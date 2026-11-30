@@ -115,6 +115,8 @@ def included(path, parts):
     suffix = Path(name).suffix
     if parts[0] == ".agents":
         return len(parts) >= 4 and parts[1] == "skills" and parts[2] in SKILLS and suffix in {".json", ".md", ".py", ".yaml"}
+    if parts[:2] == ["docs", "screenshots"] and len(parts) == 3 and suffix == ".jpg":
+        return True
     return len(parts) >= 2 and suffix in PAYLOADS.get(parts[0], set())
 
 
