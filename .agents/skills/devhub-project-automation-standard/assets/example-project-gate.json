@@ -1,0 +1,51 @@
+{
+  "current": {
+    "task_id": "devhub-demo-A",
+    "task_revision": 2,
+    "candidate_ref": "demo-candidate-a2",
+    "profile_version": "1.0",
+    "run_id": "demo-run-2"
+  },
+  "checks": [
+    {
+      "id": "current-technical-check",
+      "required": true,
+      "source": "managed_runner",
+      "environment": "synthetic-workspace"
+    },
+    {
+      "id": "owner-check",
+      "required": true,
+      "source": "owner_observation",
+      "environment": "synthetic-browser"
+    }
+  ],
+  "results": [
+    {
+      "check_id": "current-technical-check",
+      "status": "passed",
+      "task_id": "devhub-demo-A",
+      "task_revision": 2,
+      "candidate_ref": "demo-candidate-a2",
+      "profile_version": "1.0",
+      "run_id": "demo-run-2",
+      "source": "managed_runner",
+      "environment": "synthetic-workspace",
+      "observed": "演示任务的定向检查退出 0。",
+      "evidence_ref": "demo://run-2/technical-log"
+    },
+    {
+      "check_id": "owner-check",
+      "status": "passed",
+      "task_id": "devhub-demo-A",
+      "task_revision": 1,
+      "candidate_ref": "demo-candidate-a1",
+      "profile_version": "1.0",
+      "run_id": "demo-run-1",
+      "source": "owner_observation",
+      "environment": "synthetic-browser",
+      "observed": "演示旧修订的人工观察。",
+      "evidence_ref": "demo://run-1/owner-observation"
+    }
+  ]
+}

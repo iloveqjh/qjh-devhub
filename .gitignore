@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.devhub/
+.env*
+*.log
+*.backup.json
+test-results/
+__pycache__/
+docs/evidence/
+.codex/config.toml
+*.sqlite
+*.sqlite3

@@ -1,0 +1,136 @@
+import { record, reject, text } from './lifecycle.mjs';
+
+const exampleKind = 'devhub-onboarding-bills-v1';
+const exampleCriteria = ['显示操作提示', '保留原有浅色主题'];
+
+function fields(input, allowed) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some((key) => !allowed.includes(key))) {
+    reject(400, '起步请求包含不支持的字段。');
+  }
+}
+
+function createProject(input, apply) {
+  fields(input, ['name', 'goal', 'taskTitle', 'criterion']);
+  const name = text(input.name, '项目名称', { limit: 100 });
+  const goal = text(input.goal, '项目目标', { limit: 400 });
+  const taskTitle = text(input.taskTitle, '首项任务', { limit: 140, required: false });
+  const criterion = text(input.criterion, '验收条件', { limit: 280, required: false });
+  const project = apply('project.create', { name, description: goal });
+  const task = taskTitle || criterion ? apply('task.create', {
+    projectId: project.id, title: taskTitle || '完成第一项可验收成果', criteria: criterion ? [criterion] : [],
+  }) : null;
+  return { projectId: project.id, taskId: task?.id ?? null };
+}
+
+function resolveExample(state, project) {
+  const example = project.onboardingExample;
+  const task = state.tasks.find((entry) => entry.id === example.taskId && entry.projectId === project.id);
+  const feature = state.features.find((entry) => entry.id === example.featureId && entry.projectId === project.id);
+  if (!task || !feature) reject(409, '找不到合成示例的起步任务或功能。');
+  return { task, feature };
+}
+
+function prepareExampleCodeMap(state, project, feature, apply) {
+  if (project.onboardingExample.codeMapSeeded) return;
+  if (feature.revision === 1 && !state.codeLinks.some((link) => link.featureId === feature.id)) {
+    apply('feature.linkCode', { featureId: feature.id, kind: 'data', path: 'settings.json', symbol: 'showHints', note: '合成示例用此配置控制提示是否可见。' });
+  }
+  project.onboardingExample.codeMapSeeded = true;
+}
+
+function openExample(state, input, apply) {
+  fields(input, []);
+  const existing = state.projects.find((project) => project.onboardingExample?.kind === exampleKind);
+  if (existing) {
+    const { task, feature } = resolveExample(state, existing);
+    prepareExampleCodeMap(state, existing, feature, apply);
+    return { projectId: existing.id, taskId: task.id, featureId: feature.id, reused: true };
+  }
+
+  const goal = '让首次导入样例账单的人知道下一步怎么做';
+  const project = apply('project.create', {
+    name: '合成示例 · 本地账单整理器', type: '合成示例',
+    description: `${goal}。本示例用于练习项目推进、功能定位和人工验收，数据与配置均为合成。`,
+  });
+  const projectId = project.id;
+  const component = apply('feature.create', { projectId, kind: 'component', name: '账单应用' });
+  const feature = apply('feature.create', { projectId, parentId: component.id, kind: 'feature', name: '首次导入提示' });
+  const preview = apply('feature.create', { projectId, parentId: component.id, kind: 'feature', name: 'CSV 预览反馈' });
+  const first = apply('task.create', {
+    projectId, featureId: feature.id, title: '让新用户看到操作提示',
+    description: '让第一次打开账单整理器的人看到操作提示，同时保留浅色主题。',
+    criteria: exampleCriteria,
+  });
+  first.fixture = true;
+  apply('task.confirm', { id: first.id, expectedRevision: first.revision });
+  const second = apply('task.create', {
+    projectId, featureId: preview.id, title: '复查 CSV 预览中的操作引导',
+    description: '提示配置通过人工验收后，再核对样例导入预览里是否能找到后续操作。',
+    criteria: ['预览说明下一步是确认还是取消导入'],
+  });
+  apply('task.confirm', { id: second.id, expectedRevision: second.revision });
+  const plan = apply('project.plan.save', {
+    projectId, expectedRevision: 0, goal, inScope: '合成提示配置和 CSV 导入预览反馈', outOfScope: '真实账单、银行连接、对外发布',
+    milestones: [{ title: '完成一次可验收的合成导入流程', outcome: '提示配置通过检查，并确认预览中的下一步清楚可见', tasks: [
+      { taskId: first.id }, { taskId: second.id, dependsOn: [first.id] },
+    ] }],
+  });
+  apply('project.plan.approve', { projectId, expectedRevision: plan.planning.draft.revision });
+  project.onboardingExample = { kind: exampleKind, taskId: first.id, featureId: feature.id, revision: first.revision };
+  prepareExampleCodeMap(state, project, feature, apply);
+  return { projectId, taskId: first.id, featureId: feature.id, reused: false };
+}
+
+function simulateExampleDelivery(state, input, apply, applyExample) {
+  fields(input, ['taskId']);
+  const task = record(state.tasks, input.taskId, '任务');
+  const project = state.projects.find((item) => item.id === task.projectId && item.onboardingExample?.kind === exampleKind);
+  if (!project || project.onboardingExample.taskId !== task.id) reject(404, '找不到此任务的起步示例。');
+  resolveExample(state, project);
+  if (task.revision !== project.onboardingExample.revision || task.scopeHold || !task.fixture ||
+      task.criteria.length !== exampleCriteria.length || !exampleCriteria.every((criterion) => task.criteria.includes(criterion))) {
+    reject(409, '此任务的验收范围已经改变，请使用当前任务的正常交接流程。');
+  }
+  const { id: taskId, projectId, revision } = task;
+  const reportId = `onboarding-example-${taskId}`;
+  let delivery = state.deliveries.find((item) => item.projectId === projectId && item.taskId === taskId &&
+    item.revision === revision && item.reportId === reportId && item.source === 'onboarding_example');
+  let candidate = delivery && state.candidates.find((item) => item.deliveryId === delivery.id);
+  if (candidate) return { projectId, taskId, candidateId: candidate.id };
+  if (task.currentCandidateId) reject(409, '此示例已有验收候选，请先查看现有候选。');
+  if (!delivery) {
+    const handoff = state.handoffs.findLast((item) => item.projectId === projectId && item.taskId === taskId && item.revision === revision) ??
+      apply('handoff.create', { taskId });
+    delivery = applyExample('delivery.submit', {
+      schemaVersion: 1, projectId, taskId, revision, handoffId: handoff.id, inputDigest: handoff.inputDigest, reportId,
+      summary: '模拟示例：已准备打开操作提示并保留浅色主题的合成配置。两项内置配置检查供人工复查。',
+      artifact: { path: 'settings.json', content: { showHints: true, theme: 'light' } },
+    });
+  }
+  candidate = applyExample('candidate.create', { deliveryId: delivery.id });
+  applyExample('candidate.check', { id: candidate.id });
+  return { projectId, taskId, candidateId: candidate.id };
+}
+
+export function handleOnboarding(state, action, input, { apply, applyExample }) {
+  switch (action) {
+    case 'onboarding.createProject': return createProject(input, apply);
+    case 'onboarding.openExample': return openExample(state, input, apply);
+    case 'onboarding.simulateExampleDelivery': return simulateExampleDelivery(state, input, apply, applyExample);
+    case 'onboarding.retryExample': {
+      fields(input, ['taskId', 'expectedRevision']);
+      const task = record(state.tasks, input.taskId, '任务');
+      const example = state.projects.find(item => item.id === task.projectId)?.onboardingExample;
+      const candidate = state.candidates.find(item => item.id === task.currentCandidateId);
+      const delivery = state.deliveries.find(item => item.id === candidate?.deliveryId);
+      if (example?.kind !== exampleKind || example.taskId !== task.id || example.revision !== task.revision ||
+          task.status !== 'needs_changes' || candidate?.status !== 'returned' || delivery?.source !== 'onboarding_example') {
+        reject(409, '只能重新演练当前已退回的模拟交付。');
+      }
+      apply('task.confirm', { id: task.id, expectedRevision: input.expectedRevision });
+      example.revision = task.revision;
+      return simulateExampleDelivery(state, { taskId: task.id }, apply, applyExample);
+    }
+    default: return undefined;
+  }
+}

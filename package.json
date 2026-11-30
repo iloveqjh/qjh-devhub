@@ -1,0 +1,30 @@
+{
+  "name": "devhub-local",
+  "version": "0.6.1-pilot.1",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "setup": "node scripts/setup.mjs install",
+    "doctor": "node scripts/setup.mjs doctor",
+    "build": "vite build web --outDir ../dist/web --emptyOutDir",
+    "start": "node src/server.mjs",
+    "demo": "npm run build && node src/server.mjs --demo",
+    "test": "node --test tests/*.test.mjs",
+    "test:codex:live": "node scripts/codex-live-check.mjs",
+    "test:ollama:live": "node scripts/ollama-live-check.mjs",
+    "verify": "npm run test && npm run build",
+    "mcp": "node src/mcp.mjs",
+    "restore": "node src/restore.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.5.16",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "fastify": "5.12.8",
+    "postgres": "4.1.1",
+    "vue": "3.5.45",
+    "zod": "4.6.7"
+  },
+  "devDependencies": { "vite": "8.3.8", "@vitejs/plugin-vue": "6.0.11" }
+}

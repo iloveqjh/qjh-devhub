@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "features": [
+    { "key": "web", "kind": "component", "name": "账单 Web 应用", "description": "示例中的前端交付组件" },
+    { "key": "statement", "parentKey": "web", "kind": "module", "name": "账单管理" },
+    {
+      "key": "csv-import", "parentKey": "statement", "kind": "feature", "name": "导入 CSV 账单",
+      "description": "预览 CSV 并确认导入。使用合成数据记录示例路径。",
+      "code": [
+        { "kind": "page", "repository": "web", "path": "src/pages/Import.vue", "symbol": "submitImport" },
+        { "kind": "api", "repository": "server", "path": "src/routes/bills.ts", "symbol": "postImport" },
+        { "kind": "core", "repository": "server", "path": "src/bills/csv.ts", "symbol": "validateRows" },
+        { "kind": "data", "repository": "server", "path": "db/migrations/0001_bills.sql" },
+        { "kind": "test", "repository": "server", "path": "tests/bills/import.test.ts" }
+      ]
+    },
+    {
+      "key": "dedup", "parentKey": "csv-import", "kind": "feature", "name": "检查重复账单",
+      "code": [
+        { "kind": "core", "repository": "server", "path": "src/bills/csv.ts", "symbol": "validateRows" },
+        { "kind": "test", "repository": "server", "path": "tests/bills/deduplicate.test.ts" }
+      ]
+    },
+    {
+      "key": "csv-doc", "parentKey": "statement", "kind": "feature", "name": "查看账单格式说明",
+      "code": [{ "kind": "docs", "repository": "web", "path": "docs/账单导入.md" }]
+    }
+  ]
+}

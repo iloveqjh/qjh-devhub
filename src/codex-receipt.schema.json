@@ -1,0 +1,6 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": { "deliveryId": { "type": "string" } },
+  "required": ["deliveryId"]
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "QJH DevHub 项目自动化标准"
+  short_description: "把项目工作拆成可执行计划，自动核对当前任务证据，并保留验收和继续执行的边界"
+  default_prompt: "用 $devhub-project-automation-standard 为当前任务明确每条验收条件、实际证据和下一步。"

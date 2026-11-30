@@ -1,0 +1,16 @@
+{
+  "workspaceRoot": "C:/DevHub-Work/synthetic-csv",
+  "repository": "C:/DevHub-Work/synthetic-csv/repo",
+  "codexExecutable": "C:/path/to/codex.exe",
+  "gitExecutable": "C:/path/to/Git/cmd/git.exe",
+  "recipes": {
+    "修复同一批 CSV 的重复账单": {
+      "files": ["src/bills/deduplicate.ts", "tests/bills/deduplicate.test.ts"],
+      "tests": ["tests/bills/deduplicate.test.ts"]
+    },
+    "忽略没有编号的账单": {
+      "files": ["src/bills/deduplicate.ts", "tests/bills/deduplicate.test.ts"],
+      "tests": ["tests/bills/deduplicate.test.ts"]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "计划、复审与验收"
+  short_description: "按任务选择调研、拆批与复审，用实际证据验收，并判断人机分工"
+  default_prompt: "用 $devhub-plan-review-deliver 帮我梳理这个任务，说明完成标准和需要我参与的地方。"
