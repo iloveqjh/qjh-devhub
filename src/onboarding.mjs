@@ -10,12 +10,12 @@ function fields(input, allowed) {
 }
 
 function createProject(input, apply) {
-  fields(input, ['name', 'goal', 'taskTitle', 'criterion']);
+  fields(input, ['name', 'goal', 'taskTitle', 'criterion', 'structureMode']);
   const name = text(input.name, '项目名称', { limit: 100 });
   const goal = text(input.goal, '项目目标', { limit: 400 });
   const taskTitle = text(input.taskTitle, '首项任务', { limit: 140, required: false });
   const criterion = text(input.criterion, '验收条件', { limit: 280, required: false });
-  const project = apply('project.create', { name, description: goal });
+  const project = apply('project.create', { name, description: goal, structureMode: input.structureMode });
   const task = taskTitle || criterion ? apply('task.create', {
     projectId: project.id, title: taskTitle || '完成第一项可验收成果', criteria: criterion ? [criterion] : [],
   }) : null;
@@ -82,7 +82,8 @@ function openExample(state, input, apply) {
 }
 
 function simulateExampleDelivery(state, input, apply, applyExample) {
-  fields(input, ['taskId']);
+  fields(input, ['taskId', 'practice']);
+  if (input.practice !== undefined && typeof input.practice !== 'boolean') reject(400, '示例练习选项无效。');
   const task = record(state.tasks, input.taskId, '任务');
   const project = state.projects.find((item) => item.id === task.projectId && item.onboardingExample?.kind === exampleKind);
   if (!project || project.onboardingExample.taskId !== task.id) reject(404, '找不到此任务的起步示例。');
@@ -99,12 +100,13 @@ function simulateExampleDelivery(state, input, apply, applyExample) {
   if (candidate) return { projectId, taskId, candidateId: candidate.id };
   if (task.currentCandidateId) reject(409, '此示例已有验收候选，请先查看现有候选。');
   if (!delivery) {
+    const theme = input.practice && revision === 1 ? 'dark' : 'light';
     const handoff = state.handoffs.findLast((item) => item.projectId === projectId && item.taskId === taskId && item.revision === revision) ??
       apply('handoff.create', { taskId });
     delivery = applyExample('delivery.submit', {
       schemaVersion: 1, projectId, taskId, revision, handoffId: handoff.id, inputDigest: handoff.inputDigest, reportId,
-      summary: '模拟示例：已准备打开操作提示并保留浅色主题的合成配置。两项内置配置检查供人工复查。',
-      artifact: { path: 'settings.json', content: { showHints: true, theme: 'light' } },
+      summary: '模拟示例：已提交操作提示和主题的合成配置。请核对这两个结果。',
+      artifact: { path: 'settings.json', content: { showHints: true, theme } },
     });
   }
   candidate = applyExample('candidate.create', { deliveryId: delivery.id });

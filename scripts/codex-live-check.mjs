@@ -14,6 +14,7 @@ const timeoutMs = 120_000;
 const owner = { name: 'owner' };
 const host = '127.0.0.1';
 const testCriterion = 'The two synthetic bills have distinct transaction IDs';
+const testScope = 'Only inspect the reconciliation example';
 const mcpScript = fileURLToPath(new URL('../src/mcp.mjs', import.meta.url));
 
 function availablePort() {
@@ -62,7 +63,7 @@ function codexArguments(directory, handoff, reportId) {
     '-c', 'mcp_servers.devhub.env_vars=["DEVHUB_MCP_TOKEN","DEVHUB_PORT"]',
     '-c', 'mcp_servers.devhub.enabled_tools=["get_handoff","submit_delivery"]',
     '-c', 'mcp_servers.devhub.required=true', '-c', 'mcp_servers.devhub.startup_timeout_sec=20',
-    `This is a synthetic DevHub MCP smoke test. Only use DevHub MCP tools. Call get_handoff first for projectId ${handoff.projectId} and handoffId ${handoff.id}. Use the exact projectId, handoffId (reply.id), taskId, revision and inputDigest from that reply in submit_delivery. Set schemaVersion to 1 and reportId to ${reportId}. This is a read-only connection check without a code artifact. Omit artifact. Set summary to "Read the acceptance criterion: " followed by the exact criterion from the handoff. Wait for the receipt and return its delivery ID. Do not run shell commands or write files.`,
+    `This is a synthetic DevHub MCP smoke test. Only use DevHub MCP tools. Call get_handoff first for projectId ${handoff.projectId} and handoffId ${handoff.id}. Use the exact projectId, handoffId (reply.id), taskId, revision and inputDigest from that reply in submit_delivery. Set schemaVersion to 1 and reportId to ${reportId}. This is a read-only connection check without a code artifact. Omit artifact. In the summary quote the exact acceptance criterion and the exact workBoundary.workScope from the handoff. Wait for the receipt and return its delivery ID. Do not run shell commands or write files.`,
   ];
 }
 
@@ -124,8 +125,10 @@ async function checkLive(directory, port) {
   });
   try {
     const { result: setup } = await store.mutate((state) => {
-      const project = applyAction(state, 'project.create', { name: 'Synthetic Bill Organizer' }, owner);
-      const task = applyAction(state, 'task.create', { projectId: project.id, title: 'Read the synthetic bill reconciliation requirements', criteria: [testCriterion] }, owner);
+      const project = applyAction(state, 'project.create', { name: 'Synthetic Bill Organizer', structureMode: 'modular' }, owner);
+      const feature = applyAction(state, 'feature.create', { projectId: project.id, kind: 'feature', name: 'Bill reconciliation' }, owner);
+      const task = applyAction(state, 'task.create', { projectId: project.id, featureId: feature.id, title: 'Read the synthetic bill reconciliation requirements',
+        criteria: [testCriterion], workScope: testScope }, owner);
       applyAction(state, 'task.confirm', { id: task.id, expectedRevision: 1 }, owner);
       const handoff = applyAction(state, 'handoff.create', { taskId: task.id }, owner);
       const grant = applyAction(state, 'grant.create', { handoffId: handoff.id }, owner);
@@ -148,7 +151,7 @@ async function checkLive(directory, port) {
       ...cli, codexTraffic, revokedHttp,
       delivery: delivery ? { id: delivery.id, reportId: delivery.reportId, state: delivery.status, source: delivery.source,
         artifactKind: delivery.artifact?.kind, inputDigest: setup.handoff.inputDigest,
-        criterionMatched: delivery.summary.includes(testCriterion) } : null,
+        criterionMatched: delivery.summary.includes(testCriterion), scopeMatched: delivery.summary.includes(testScope) } : null,
     };
   } finally {
     if (grantId) await store.mutate((state) => applyAction(state, 'grant.revoke', { id: grantId }, owner)).catch(() => {});
@@ -162,7 +165,8 @@ async function checkLive(directory, port) {
   } finally { await reopened.close(); }
   const completedTools = new Set(result.tools.filter((tool) => tool.status === 'completed' && !tool.error).map((tool) => tool.tool));
   result.pass = result.exitCode === 0 && !result.timedOut && !result.interrupted && completedTools.has('get_handoff') &&
-    completedTools.has('submit_delivery') && result.delivery?.source === 'agent' && result.delivery.criterionMatched && result.delivery.artifactKind === undefined &&
+    completedTools.has('submit_delivery') && result.delivery?.source === 'agent' && result.delivery.criterionMatched && result.delivery.scopeMatched &&
+    result.delivery.artifactKind === undefined &&
     result.persistedAfterReopen && result.revokedHttp === 401 &&
     result.codexTraffic.some(({ method, http }) => method === 'GET' && http === 200) &&
     result.codexTraffic.some(({ method, http }) => method === 'POST' && http === 200);

@@ -11,6 +11,7 @@ const actionStages = {
 }
 
 export function taskProgress(view, run, awaitingVerification) {
+  if (view.boundaryIssue && view.stage !== 'scope_hold') return { group: 'action', order: 4, label: '待确定功能或范围', action: '处理范围', tone: 'amber' }
   if (view.stage === 'accepted') return { group: 'done', label: '已验收', action: '查看验收', tone: 'green' }
   if (view.stage === 'dependency_wait') return { group: 'waiting', label: '等待前置任务', action: '查看前置任务', tone: 'neutral' }
   if (['reported', 'waiting', 'ready_to_handoff'].includes(view.stage)) {

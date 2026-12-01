@@ -1,5 +1,7 @@
 # QJH DevHub implementation scope
 
+Start with [AI 接手指南](docs/AI接手指南.md). It gives separate entry points for maintaining DevHub itself and continuing a task tracked by DevHub.
+
 - Work in this standalone repository and dedicated QJH DevHub test instances. Use synthetic data in all tests and previews.
 - Maintain one shared task, revision, delivery, evidence and release path. Commercial facts and discovery observations use separate records and permissions.
 - Preserve file and scoped MCP handoff. Automated work may only produce a draft, and the local model may only process the fixed synthetic configuration workflow.

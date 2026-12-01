@@ -5,6 +5,7 @@ const props = defineProps({
   checks: { type: Array, required: true },
   sourceLabels: { type: Object, required: true },
   actionLabel: { type: Function, required: true },
+  showResult: Boolean,
   busy: Boolean,
 })
 defineEmits(['act'])
@@ -29,10 +30,10 @@ const rows = computed(() => props.checks.map(check => ({
         <span class="badge" :class="`badge-${status[1]}`">{{ status[0] }}</span>
         <div>
           <strong>{{ check.criterion }}</strong>
-          <p v-if="check.reason && check.status !== 'passed'">{{ check.reason }}</p>
-          <details v-if="check.source || check.environment || (check.reason && check.status === 'passed')">
+          <p v-if="check.reason && (showResult || check.status !== 'passed')">{{ check.reason }}</p>
+          <details v-if="check.source || check.environment || (check.reason && check.status === 'passed' && !showResult)">
             <summary>检查依据</summary>
-            <p v-if="check.status === 'passed' && check.reason">{{ check.reason }}</p>
+            <p v-if="check.status === 'passed' && check.reason && !showResult">{{ check.reason }}</p>
             <small v-if="check.source || check.environment">
               <template v-if="check.source">{{ sourceLabels[check.source] || check.source }}</template><template v-if="check.source && check.environment"> · </template>{{ check.environment }}
             </small>

@@ -28,7 +28,9 @@ export function createApp({ store, attachmentStore, port = 4180, ownerCode, runn
   const app = Fastify({ logger: false, trustProxy: false, bodyLimit: 131_072 });
   const jsonParser = app.getDefaultJsonParser(app.initialConfig.onProtoPoisoning, app.initialConfig.onConstructorPoisoning);
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, body, done) => {
-    if (request.params.action === 'delivery.submit' || checkedJsonRoutes.has(request.routeOptions.url)) request[originalJson] = body;
+    if (['delivery.submit', 'delivery.receive'].includes(request.params.action) || checkedJsonRoutes.has(request.routeOptions.url)) {
+      request[originalJson] = body;
+    }
     jsonParser(request, body, done);
   });
   const canonicalHost = `127.0.0.1:${port}`;
@@ -61,7 +63,10 @@ export function createApp({ store, attachmentStore, port = 4180, ownerCode, runn
   app.setErrorHandler((error, request, reply) => {
     const status = error.statusCode ?? 500;
     if (status >= 500) onError(error);
-    reply.code(status).send({ error: status >= 500 ? '本机服务操作失败，请查看终端。' : error.message });
+    reply.code(status).send({
+      error: status >= 500 ? '本机服务操作失败，请查看终端。' : error.message,
+      ...(status < 500 && error.publicCode && { code: error.publicCode }),
+    });
   });
 
   function checkWrite(request) {
@@ -214,7 +219,7 @@ export function createApp({ store, attachmentStore, port = 4180, ownerCode, runn
     for (const runId of invalidated) codex.cancel(runId);
     if (action === 'run.cancel') runner.cancel(result.id);
     if (action === 'codex.cancel') codex.cancel(result.id);
-    if (['task.confirm', 'task.correct', 'engagement.change'].includes(action)) {
+    if (['task.confirm', 'task.correct', 'task.setFeature', 'engagement.change'].includes(action)) {
       for (const run of state.runs.filter((item) => item.status === 'stale')) runner.cancel(run.id);
       for (const run of state.codexRuns.filter((item) => item.status === 'stale')) codex.cancel(run.id);
     }

@@ -6,6 +6,7 @@ import { checkDeliveryFields } from '../../src/delivery-json.mjs'
 
 const props = defineProps({
   projectId: { type: String, required: true },
+  modular: Boolean,
   initialFeatureId: { type: String, default: '' },
   features: { type: Array, required: true },
   codeLinks: { type: Array, required: true },
@@ -243,10 +244,15 @@ function unlinkCode(node, link) {
 }
 
 function connectTask(node) {
-  props.openForm('关联研发任务', [choice('id', '选择一个已有任务', availableTasks.value.map(task => {
+  const taskOptions = availableTasks.value.map(task => ({ id: task.id, featureId: task.featureId, title: task.title, revision: task.revision }))
+  props.openForm('关联研发任务', [choice('id', '选择一个已有任务', taskOptions.map(task => {
     const previous = nodeById.value.get(task.featureId)
     return option(task.id, previous ? `${task.title}（当前：${nodeLabel(previous)}）` : task.title)
-  }))], values => props.performAction('task.setFeature', { id: values.id, featureId: node.id }, '已关联研发任务'),
+  }))], ({ id }) => {
+    const task = taskOptions.find(item => item.id === id)
+    return props.performAction('task.setFeature', { id, featureId: node.id, expectedRevision: task.revision,
+      ...(props.modular && task.featureId !== node.id && { workScope: '' }) }, '已关联研发任务')
+  },
   { description: nodeLabel(node), submitLabel: '关联任务' })
 }
 
@@ -307,7 +313,7 @@ async function applyImport() {
       <button v-if="matchedFiles.length > fileLimit" class="text-button" type="button" @click="fileLimit += filePageSize">再显示 {{ Math.min(filePageSize, matchedFiles.length - fileLimit) }} 个文件</button>
     </section>
     <div v-if="!nodes.length" class="map-empty">
-      <p>添加一个功能，就能关联代码和任务。</p>
+      <p>{{ modular ? '先写一项可以单独验收的功能，例如「课表导入」。' : '添加一个功能，就能关联代码和任务。' }}</p>
       <button class="button primary" type="button" :disabled="busy" @click="newNode()"><Icon name="plus" :size="16" />添加第一项功能</button>
     </div>
     <div v-else class="map-grid">
@@ -354,10 +360,11 @@ async function applyImport() {
           </article>
         </section>
         <section class="map-section" aria-label="本条目关联的研发任务">
-          <div class="record-title"><h4>研发任务 · {{ selectedTasks.length }}</h4><div class="button-row">
+          <div class="record-title"><h4>研发任务 · {{ selectedTasks.length }}</h4><div v-if="!modular || (selected.kind === 'feature' && !selectedChildren.length)" class="button-row">
             <button v-if="availableTasks.length" class="button secondary button-small" type="button" :disabled="busy" @click="connectTask(selected)">关联任务</button>
             <button class="button secondary button-small" type="button" :disabled="busy" @click="$emit('create-task', selected)"><Icon name="plus" :size="15" />从此功能建任务</button>
           </div></div>
+          <p v-if="modular && (selected.kind !== 'feature' || selectedChildren.length)">为具体的下级功能建任务。</p>
           <ul v-if="selectedTasks.length" class="map-tasks"><li v-for="task in selectedTasks" :key="task.id"><a class="text-button" :href="`#projects/task/${task.id}`">{{ task.title }} <Icon name="arrow" :size="13" /></a><span v-if="taskWorkflow.get(task.id)" class="badge badge-neutral">{{ taskWorkflow.get(task.id).label }}</span></li></ul>
         </section>
       </article>

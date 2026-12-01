@@ -164,8 +164,12 @@ test('only the marked lesson simulates one pending delivery and uses determinist
 test('a returned tutorial can be rehearsed again while preserving its original decision', async t => {
   const { send, store } = await workbench(t);
   const { result: { taskId } } = await send('onboarding.openExample', {});
-  const { result: { candidateId }, state } = await send('onboarding.simulateExampleDelivery', { taskId });
+  const { result: { candidateId }, state } = await send('onboarding.simulateExampleDelivery', { taskId, practice: true });
   const first = state.candidates.find(c => c.id === candidateId);
+  assert.equal(first.gate.status, 'blocked');
+  assert.deepEqual(first.gate.blocked, ['保留原有浅色主题']);
+  assert.match(first.gate.checks.find(item => item.status === 'failed').reason, /实际是深色/);
+  await send('candidate.decide', { id: first.id, decision: 'accept', reason: '忽略失败', expectedGateDigest: first.gate.digest }, 409);
   const decision = { id: first.id, decision: 'return', reason: '重走模拟演练', expectedGateDigest: first.gate.digest };
   await send('candidate.decide', decision);
   assert.equal((await send('candidate.decide', decision)).result.duplicate, true);
@@ -176,6 +180,7 @@ test('a returned tutorial can be rehearsed again while preserving its original d
   assert.equal(next.candidates.find(c => c.id === first.id).status, 'returned');
   assert.equal(next.candidates.find(c => c.id === first.id).decisions.length, 1);
   assert.equal(next.candidates.find(c => c.id === result.candidateId).status, 'pending');
+  assert.equal(next.candidates.find(c => c.id === result.candidateId).gate.status, 'ready');
   await send('onboarding.retryExample', retry, 409);
   assert.equal((await store.read()).deliveries.length, 2);
 });

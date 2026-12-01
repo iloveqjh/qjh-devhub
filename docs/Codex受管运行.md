@@ -7,7 +7,7 @@
 1. 先安装 QJH DevHub 并确认本机可运行 Codex CLI、Git 和 Node。Codex 使用现有登录。原生 MXC 的适用性可以用 [Windows MXC 启动探针](https://learn.chatgpt.com/docs/windows/windows-sandbox#mxc-compatibility) 检查。
 2. 新建专用合成仓库，保留独立的 `.git`，不配置远程地址。仓库是专用工作区根目录的直接子目录。为合成改动及确定的 Node 测试文件建立基线提交。受管规则暂按任务标题精确匹配，列出本任务的文件和测试。
 3. 把 [配置示例](../examples/codex-managed.sample.json) 复制到 QJH DevHub 之外的专用配置目录。填写实际绝对路径，Codex 和 Git 可以在 PowerShell 用 `(Get-Command codex.exe).Source` 和 `(Get-Command git.exe).Source` 查到。Git 执行入口应是 Git for Windows 的 `cmd/git.exe`。如果 Codex 只通过本机代理连接，可在这份配置中填 `proxy`，例如 `http://127.0.0.1:7890`。
-4. 在同一 PowerShell 里将 `DEVHUB_CODEX_CONFIG` 设置为配置文件绝对路径，然后用 `npm.cmd start` 启动 QJH DevHub。模型连接按 Codex 的现有登录和配置执行。工作区文件权限和命令网络由 Windows 原生隔离约束。
+4. 在同一 PowerShell 里将 `DEVHUB_CODEX_CONFIG` 设置为配置文件绝对路径，然后用 `npm.cmd start` 启动 QJH DevHub。受管进程使用本机 Codex 登录，启动时带 `--ignore-user-config`，推理强度固定为 `low`。使用的默认模型由实际 CLI 环境决定。工作区文件权限和命令网络由 Windows 原生隔离约束。
 
 ```powershell
 $env:DEVHUB_CODEX_CONFIG = 'C:\DevHub-Work\synthetic-csv\managed.json'

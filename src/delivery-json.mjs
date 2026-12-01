@@ -23,14 +23,18 @@ export function checkDeliveryFields(source) {
 }
 
 export function parseManualDelivery(source) {
+  const blocks = [...source.matchAll(/^([ \t]*\x60{3}json[ \t]*\r?\n)([\s\S]*?)^[ \t]*\x60{3}[ \t]*\r?$/gim)];
+  if (blocks.length > 1) throw new SyntaxError('找到多份 JSON。请只复制本次交付报告的代码块，再保存。');
+  const [block] = blocks;
   const fence = /^(\s*\x60{3}(?:json)?)([\s\S]*?)\x60{3}\s*$/i.exec(source);
-  // Keep line and column numbers aligned with the editable text, including a Markdown fence.
-  const json = fence ? fence[1].replace(/[^\r\n]/g, ' ') + fence[2] : source;
+  // Keep duplicate-field diagnostics aligned with the pasted text.
+  const json = block ? source.slice(0, block.index + block[1].length).replace(/[^\r\n]/g, ' ') + block[2]
+    : fence ? fence[1].replace(/[^\r\n]/g, ' ') + fence[2] : source;
   let value;
   try {
     value = JSON.parse(json.trim());
   } catch {
-    throw new SyntaxError('读不到交付报告。请粘贴 AI 返回的完整 JSON，或选择报告文件。');
+    throw new SyntaxError('读不到交付报告。请用 AI 回复中报告代码块的复制按钮，或选择报告文件。');
   }
   checkDeliveryFields(json);
   return value;

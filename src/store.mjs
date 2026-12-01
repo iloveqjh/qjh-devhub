@@ -6,6 +6,7 @@ import postgres from 'postgres';
 import { interruptCodexRuns, validateStoredCodexChecks } from './codex-jobs.mjs';
 import { validatePlanning } from './planning.mjs';
 import { validateProjectManagement } from './project-management.mjs';
+import { validateWorkBoundaries } from './work-boundaries.mjs';
 import { openLocalLease } from './local-lease.mjs';
 
 const originalCollections = [
@@ -227,6 +228,7 @@ export function restoreBackup(state, backup) {
   }
   validatePlanning(stored);
   validateProjectManagement(stored, backup.schemaVersion);
+  validateWorkBoundaries(stored);
   const checkIds = new Set();
   for (const run of stored.codexRuns) {
     const handoff = handoffById.get(run.handoffId);

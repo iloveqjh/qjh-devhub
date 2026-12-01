@@ -9,7 +9,7 @@ const props = defineProps({
   managedAvailable: Boolean,
   busy: Boolean,
 })
-defineEmits(['manual', 'start', 'submit'])
+const emit = defineEmits(['manual', 'start', 'submit', 'copied'])
 
 const titleId = useId()
 const text = computed(() => props.instructions?.trim() || '')
@@ -27,7 +27,10 @@ async function copyInstructions() {
   if (!content) return
   try {
     await navigator.clipboard.writeText(content)
-    if (content === text.value) copyFeedback.value = '任务说明已复制。'
+    if (content === text.value) {
+      copyFeedback.value = '任务说明已复制。'
+      emit('copied')
+    }
   } catch {
     if (content !== text.value) return
     showInstructions.value = true
@@ -37,20 +40,21 @@ async function copyInstructions() {
     instructionsField.value?.select()
   }
 }
+defineExpose({ copyInstructions })
 </script>
 
 <template>
   <section class="connection" :aria-labelledby="titleId">
     <h3 :id="titleId">手工交接</h3>
     <template v-if="text">
-      <p>复制到 AI 对话，完成后导入报告。</p>
+      <p>复制到你使用的 AI 对话，完成后带回报告或成品文件。</p>
       <div class="button-row">
         <button type="button" class="button primary" :disabled="busy" @click="copyInstructions"><Icon name="file" :size="16" />复制任务说明</button>
         <button type="button" class="button secondary" :disabled="busy" @click="$emit('submit')">带回 AI 的结果</button>
       </div>
       <details :open="showInstructions" @toggle="showInstructions = $event.target.open">
         <summary>预览任务说明</summary>
-        <textarea ref="instructionsField" :value="text" aria-label="可复制的任务说明" readonly rows="5"></textarea>
+        <textarea ref="instructionsField" :value="text" aria-label="可复制的任务说明" readonly rows="5" @copy="emit('copied')"></textarea>
       </details>
       <p class="connection-feedback" role="status">{{ copyFeedback }}</p>
     </template>

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { record, reject, text } from './lifecycle.mjs';
 import { assertActiveTask, assertActiveProject } from './project-management.mjs';
+import { indexWorkBoundaries, workBoundary, workBoundaryIssue } from './work-boundaries.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const commit = /^(?:[\da-f]{40}|[\da-f]{64})$/i;
@@ -151,15 +152,16 @@ function handoffDependenciesMatch(state, task, handoff) {
   return isDeepStrictEqual(dependencyCandidates(state, task), handoff.planningContext?.dependencyCandidates ?? []);
 }
 
-function candidateUsesCurrentDependencies(state, task, candidate) {
+function candidateUsesCurrentDependencies(state, task, candidate, boundaries) {
   const delivery = state.deliveries.find((item) => item.id === candidate.deliveryId);
   const handoff = state.handoffs.find((item) => item.id === delivery?.handoffId);
-  return Boolean(handoff && handoffDependenciesMatch(state, task, handoff));
+  return Boolean(handoff && handoffDependenciesMatch(state, task, handoff) &&
+    !workBoundaryIssue(workBoundary(state, task, boundaries), handoff));
 }
 
-function eligibleAcceptance(state, task) {
+function eligibleAcceptance(state, task, boundaries) {
   const candidate = currentCandidate(state, task);
-  return Boolean(candidate && candidateUsesCurrentDependencies(state, task, candidate));
+  return Boolean(candidate && candidateUsesCurrentDependencies(state, task, candidate, boundaries));
 }
 
 export function assertTaskDependencies(state, task) {
@@ -167,7 +169,8 @@ export function assertTaskDependencies(state, task) {
   const plan = state.projects.find((project) => project.id === task.projectId)?.planning?.active;
   if (!plan || !planTasks(plan).some((item) => item.taskId === task.id && item.dependsOn.length)) return;
   const byId = new Map(state.tasks.filter((entry) => entry.projectId === task.projectId).map((entry) => [entry.id, entry]));
-  const dependencies = dependencyStatus(plan, (taskId) => eligibleAcceptance(state, byId.get(taskId)));
+  const boundaries = indexWorkBoundaries(state);
+  const dependencies = dependencyStatus(plan, (taskId) => eligibleAcceptance(state, byId.get(taskId), boundaries));
   if (!dependencies.get(task.id).ready) reject(409, '先验收本任务在当前项目计划中的前置任务。');
 }
 
@@ -188,7 +191,7 @@ export function planningContext(state, task) {
     dependencyCandidates: dependencyCandidates(state, task) };
 }
 
-export function buildPlanning(state, workflowTasks) {
+export function buildPlanning(state, workflowTasks, boundaries) {
   const projects = new Map();
   const tasks = new Map();
   const byId = new Map(workflowTasks.map((task) => [task.taskId, task]));
@@ -197,7 +200,7 @@ export function buildPlanning(state, workflowTasks) {
   for (const project of state.projects) {
     const plan = project.planning?.active;
     if (!plan) continue;
-    const dependencies = dependencyStatus(plan, (taskId) => eligibleAcceptance(state, sourceTasks.get(taskId)));
+    const dependencies = dependencyStatus(plan, (taskId) => eligibleAcceptance(state, sourceTasks.get(taskId), boundaries));
     const milestones = plan.milestones.map((milestone) => {
       const entries = milestone.tasks.map(({ taskId }) => {
         const task = byId.get(taskId);

@@ -4,6 +4,48 @@ import { createApp } from '../src/server.mjs';
 import { createStore } from '../src/store.mjs';
 import { manualHandoffInstructions } from '../web/src/handoff-view.js';
 import { sortProjectActions, taskProgress } from '../web/src/workspace-view.js';
+import { applyAction } from '../src/core.mjs';
+import { emptyState } from '../src/store.mjs';
+
+test('a correction can carry current rules and explicitly selected notes without dropping protected checks', () => {
+  const state = emptyState();
+  const act = (name, data) => applyAction(state, name, data, { name: 'owner' });
+  const project = act('project.create', { name: '合成账单' });
+  const required = '核对重复导入不新增记录';
+  const rule = { criterion: required, source: 'owner_observation', environment: '本机', requiresAttachment: true };
+  const initial = act('task.create', { projectId: project.id, title: '修正重复导入', description: '列表只显示文件名作为唯一字段。', criteria: [required, '只显示文件名'], criterionRules: [rule] });
+  act('task.confirm', { id: initial.id, expectedRevision: 1 });
+  const h1 = act('handoff.create', { taskId: initial.id });
+  const shared = act('memory.add', { projectId: project.id, kind: 'decision', title: '去重依据', notes: '编号一致才去重', source: '本地合成决策', shareInHandoff: true });
+  const update = (current, direction, fields = {}) => act('task.correct', { id: initial.id, expectedRevision: current.revision,
+    previousHandoffId: current.id, direction, selectedMemoryIds: [shared.id], ...fields });
+  const second = update(h1, '按账单编号去重。').handoff;
+  const progress = act('delivery.submit', { projectId: project.id, taskId: initial.id, handoffId: second.id, revision: 2,
+    inputDigest: second.inputDigest, reportId: 'prior-progress', summary: '合成进展：错误样例已准备' });
+  const nextCriteria = [required, '只显示重复条数'];
+  assert.throws(() => update(second, '更换显示列。', { criteria: ['只显示重复条数'] }), /专门的证据条件/);
+  assert.throws(() => act('task.confirm', { id: initial.id, expectedRevision: 2, criteria: ['只显示重复条数'] }), /专门的证据条件/);
+  const third = update(second, '按账单编号去重。已检查 CSV。现在只显示重复条数。', {
+    criteria: nextCriteria, description: '列表仅显示重复条数。',
+    progressDeliveryId: progress.id,
+  }).handoff;
+  assert.equal(third.revision, 3);
+  assert.deepEqual(third.criterionRules, [rule]);
+  assert.deepEqual(third.selectedContext.map(note => note.id), [shared.id]);
+  const output = manualHandoffInstructions(third);
+  assert.match(output, /按账单编号去重。已检查 CSV/);
+  assert.match(output, /编号一致才去重/);
+  assert.match(output, /上一轮回报（修订 2，供核对）\n合成进展：错误样例已准备/);
+  assert.doesNotMatch(output, /只显示文件名/);
+  assert.ok(second.criteria.includes('只显示文件名'));
+  assert.match(second.description, /列表只显示文件名/);
+  const fourth = update(third, third.correction.direction, { criterionRules: [] }).handoff;
+  assert.throws(() => update(fourth, '错误引用', { progressDeliveryId: progress.id }), /当前交接的回报/);
+  assert.equal(fourth.correction.priorProgress, undefined);
+  assert.deepEqual(fourth.criterionRules, []);
+  assert.deepEqual(fourth.criteria, nextCriteria);
+  assert.equal(fourth.correction.direction, third.correction.direction);
+});
 
 test('the project follows the current feature handoff, correction, delivery and evidence', async () => {
   const store = await createStore({ directory: 'memory://' });

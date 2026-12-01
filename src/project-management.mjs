@@ -19,6 +19,13 @@ export function assertActiveHandoff(state, task, handoff) {
   if (!currentHandoffEpoch(task, handoff)) changeError('这份交接已经关闭，请使用恢复后新建的交接。');
 }
 
+export function hasUnsettledWork(state, taskIds) {
+  return state.codexRuns.some(run => (taskIds.has(run.taskId) || taskIds.has(run.continuation?.sourceTaskId)) &&
+    (run.uncertain || ['queued', 'running', 'cancelling'].includes(run.status))) ||
+    state.runs.some(run => taskIds.has(run.taskId) &&
+      (run.capacityUnconfirmed || ['awaiting_approval', 'queued', 'running'].includes(run.status)));
+}
+
 function checkManagementRevision(item, data) {
   if (data.expectedManagementRevision !== (item.managementRevision ?? 0)) changeError('管理状态已更新，请刷新后重试。');
 }
@@ -50,11 +57,7 @@ export function setActivity(state, record, data, kind) {
   if (next !== 'active') {
     const tasks = project ? state.tasks.filter(task => task.projectId === record.id) : [record];
     const ids = new Set(tasks.map(task => task.id));
-    if (state.codexRuns.some(run => (ids.has(run.taskId) || ids.has(run.continuation?.sourceTaskId)) &&
-        (['queued', 'running', 'cancelling'].includes(run.status) || run.uncertain)) ||
-        state.runs.some(run => ids.has(run.taskId) && (['queued', 'running', 'awaiting_approval'].includes(run.status) || run.capacityUnconfirmed))) {
-      changeError(stoppedMessage);
-    }
+    if (hasUnsettledWork(state, ids)) changeError(stoppedMessage);
     const handoffs = new Set(state.handoffs.filter(item => ids.has(item.taskId)).map(item => item.id));
     for (const grant of state.grants) if (handoffs.has(grant.handoffId)) grant.revokedAt ??= new Date().toISOString();
     for (const task of tasks) task.handoffEpoch = (task.handoffEpoch ?? 0) + 1;

@@ -26,7 +26,8 @@ export function branchTaskCounts(nodesById, tasks, workflowByTask) {
   const counts = new Map()
   for (const task of tasks) {
     if (task.activity && task.activity !== 'active') continue
-    const accepted = workflowByTask.get(task.id)?.stage === 'accepted'
+    const view = workflowByTask.get(task.id)
+    const accepted = view?.stage === 'accepted' && !view.boundaryIssue
     const visited = new Set()
     for (let node = nodesById.get(task.featureId); node && !visited.has(node.id); node = nodesById.get(node.parentId)) {
       visited.add(node.id)

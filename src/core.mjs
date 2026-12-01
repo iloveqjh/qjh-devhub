@@ -2,8 +2,9 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { digest } from './store.mjs';
 import { handleLifecycle, summarizeEngagement } from './lifecycle.mjs';
 import { handleDiscovery } from './discovery.mjs';
-import { assertActiveProject, assertActiveTask, assertActiveHandoff, renameProject, setActivity } from './project-management.mjs';
+import { assertActiveProject, assertActiveTask, assertActiveHandoff, currentHandoffEpoch, hasUnsettledWork, renameProject, setActivity } from './project-management.mjs';
 import { featureContext, handleFeature } from './features.mjs';
+import { workBoundary, workBoundaryIssue, workBoundaryMessages } from './work-boundaries.mjs';
 import { buildWorkflow } from './workflow.mjs';
 import { assertCodexContinuation, manageCodexRun, queueApprovedSuccessor, staleCodexRuns } from './codex-jobs.mjs';
 import { assertHandoffDependencies, assertTaskDependencies, handlePlanning, planningContext } from './planning.mjs';
@@ -19,8 +20,8 @@ const sha256 = /^[a-f0-9]{64}$/i;
 const gitCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const directionReportId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
 
-export function fail(statusCode, message) {
-  throw Object.assign(new Error(message), { statusCode });
+export function fail(statusCode, message, publicCode) {
+  throw Object.assign(new Error(message), { statusCode, publicCode });
 }
 
 export function fixedEqual(first, second) {
@@ -98,10 +99,27 @@ function getCandidate(state, id, mustBeCurrent = true) {
   return { candidate, task };
 }
 
+function assertWorkBoundary(state, task, handoff) {
+  const boundary = workBoundary(state, task);
+  const issue = workBoundaryIssue(boundary, handoff);
+  if (issue) fail(409, workBoundaryMessages[issue], 'work_boundary_' + issue);
+  if (boundary.scope && handoff) {
+    assertLatestHandoff(state, task, handoff.id);
+    assertTaskDependencies(state, task);
+    assertHandoffDependencies(state, task, handoff);
+  }
+  return boundary.scope;
+}
+
 function createHandoff(state, task, selectedMemoryIds = []) {
   assertActiveTask(state, task);
   assertCurrent(task, task.revision);
+  const boundary = assertWorkBoundary(state, task);
+  if (boundary && ['accepted', 'needs_changes'].includes(task.status)) fail(409, '这轮已有验收决定。请确认新的任务修订。');
   assertTaskDependencies(state, task);
+  const candidate = state.candidates.find((item) => item.id === task.currentCandidateId);
+  if (candidate?.status === 'pending') fail(409, '当前已有待验收结果。若要重新交接，请先调整方向，建立新修订。');
+  if (taskHasActiveRun(state, task)) fail(409, '当前交接正在执行。结束运行后再更换任务说明。');
   if (!Array.isArray(selectedMemoryIds) || selectedMemoryIds.length > 8 || new Set(selectedMemoryIds).size !== selectedMemoryIds.length) fail(400, '最多选择 8 条不同的项目资料。');
   const contextAsOf = now();
   const selectedContext = selectedMemoryIds.map((id) => {
@@ -129,6 +147,7 @@ function createHandoff(state, task, selectedMemoryIds = []) {
     baseline: task.fixture ? { showHints: false, theme: 'light' } : null,
     criterionRules: task.criterionRules ?? [], selectedContext, contextAsOf,
     featureContext: featureContext(state, task, baselineRef),
+    ...(boundary ? { workBoundary: boundary } : {}),
     ...(correction ? { correction } : {}),
     ...(plan ? { planningContext: plan } : {}),
   });
@@ -164,6 +183,7 @@ export function authorizeGrant(state, token) {
   const task = findRow(state.tasks, handoff.taskId);
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
+  assertWorkBoundary(state, task, handoff);
   if (grant.codexRunId) {
     const run = findRow(state.codexRuns, grant.codexRunId);
     if (run.status !== 'running' || run.grantId !== grant.id) fail(401, '当前受管运行授权已失效。');
@@ -178,6 +198,7 @@ function createGrant(state, handoff, scope = {}) {
   const task = findRow(state.tasks, handoff.taskId);
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
+  assertWorkBoundary(state, task, handoff);
   const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
   const grant = record({ handoffId: handoff.id, projectId: handoff.projectId, tokenHash: digest(token),
     expiresAt: new Date(Date.now() + 3600_000).toISOString(), revokedAt: null, ...scope });
@@ -192,6 +213,7 @@ function reportContext(state, data, actor) {
   if (handoff.projectId !== data.projectId || task.id !== data.taskId) fail(404, '这条记录不存在或不可访问。');
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
+  assertWorkBoundary(state, task, handoff);
   if (data.revision !== handoff.revision || !fixedEqual(data.inputDigest, handoff.inputDigest)) fail(409, '报告与已保存的交接快照不匹配。');
   return { handoff, task };
 }
@@ -217,9 +239,10 @@ function submitDelivery(state, data, actor) {
   const reportDigest = digest({ reportId, summary, output });
   const existing = state.deliveries.find((entry) => entry.handoffId === handoff.id && entry.reportId === reportId);
   if (existing) {
-    if (existing.reportDigest !== reportDigest) fail(409, '同一报告 ID 已经用于其他内容。');
+    if (existing.reportDigest !== reportDigest) fail(409, '同一报告 ID 已经用于其他内容。', 'report_id_conflict');
     return { ...existing, duplicate: true };
   }
+  if (!actor.reportId) assertLatestHandoff(state, task, handoff.id);
   if (['accepted', 'needs_changes'].includes(task.status)) fail(409, '本修订已验收或退回。请使用确认后的新修订回传。');
   const delivery = record({
     handoffId: handoff.id, taskId: task.id, projectId: task.projectId, revision: handoff.revision,
@@ -227,14 +250,29 @@ function submitDelivery(state, data, actor) {
     sourceIdentity: actor.id ?? null,
   });
   state.deliveries.push(delivery);
-  if (task.status !== 'accepted') task.status = 'delivered';
+  if (latestTaskHandoff(state, task)?.id === handoff.id && task.status !== 'accepted') task.status = 'delivered';
   return delivery;
+}
+
+function latestTaskHandoff(state, task) {
+  return state.handoffs.findLast((item) => item.taskId === task.id && item.revision === task.revision && currentHandoffEpoch(task, item));
+}
+
+function assertLatestHandoff(state, task, handoffId) {
+  if (latestTaskHandoff(state, task)?.id !== handoffId) fail(409, '这份交接已被更新。请让 AI 使用当前任务说明回传。');
+}
+
+function taskHasActiveRun(state, task) {
+  return state.runs.some((item) => item.taskId === task.id && item.revision === task.revision && activeRuns.has(item.status)) ||
+    state.codexRuns.some((item) => item.taskId === task.id && item.revision === task.revision && currentHandoffEpoch(task, item) &&
+      ['queued', 'running', 'cancelling'].includes(item.status));
 }
 
 function reportDirection(state, data, actor) {
   const allowed = ['handoffId', 'projectId', 'taskId', 'revision', 'inputDigest', 'reportId', 'approach', 'reason', 'nextAction', 'assumptions'];
   if (Object.keys(data).some((key) => !allowed.includes(key))) fail(400, '方向汇报包含未知字段。');
   const { handoff, task } = reportContext(state, data, actor);
+  assertLatestHandoff(state, task, handoff.id);
   if (typeof data.reportId !== 'string' || !directionReportId.test(data.reportId)) fail(400, '方向汇报编号无效。');
   const assumptions = data.assumptions === undefined ? [] : data.assumptions;
   if (!Array.isArray(assumptions) || assumptions.length > 6) fail(400, '最多填写 6 条待确认事项。');
@@ -365,11 +403,18 @@ function confirmTask(state, task, data) {
   }
   const nextCriteria = data.criteria === undefined ? task.criteria : criteria(data.criteria);
   if (!nextCriteria.length) fail(400, '至少提供一条验收标准。');
+  const priorRules = task.criterionRules ?? [];
+  if (data.criterionRules === undefined && priorRules.some((rule) => !nextCriteria.includes(rule.criterion))) {
+    if (task.scopeHold) fail(409, '保留原证据条目，或在本表单选择明确移除被新范围替换的证据条件。');
+    fail(409, '这项标准绑定了专门的证据条件。请先在任务设置中将该项切换为通用证据，再修改标准。');
+  }
+  const nextRules = data.criterionRules === undefined ? priorRules : criterionRules(data.criterionRules, nextCriteria);
   const description = data.description === undefined ? task.description : text(data.description, '任务说明', 4000, true);
   const title = data.title === undefined ? task.title : text(data.title, '任务标题', 140);
   if (task.status !== 'inbox') {
     (task.history ??= []).push({ revision: task.revision, title: task.title, description: task.description, criteria: task.criteria,
-      baselineRef: task.baselineRef ?? null, criterionRules: task.criterionRules ?? [], at: now() });
+      baselineRef: task.baselineRef ?? null, criterionRules: task.criterionRules ?? [], at: now(),
+      ...(task.workScope !== undefined && { featureId: task.featureId ?? null, workScope: task.workScope, workKind: task.workKind }) });
     task.revision++;
   }
   task.scopeHold = false;
@@ -384,13 +429,32 @@ function confirmTask(state, task, data) {
   task.description = description;
   task.criteria = nextCriteria;
   if (data.baselineRef !== undefined) task.baselineRef = reference(data.baselineRef);
-  task.criterionRules = data.criterionRules === undefined ? (task.criterionRules ?? []).filter((rule) => nextCriteria.includes(rule.criterion)) : criterionRules(data.criterionRules, nextCriteria);
+  task.criterionRules = nextRules;
   staleRuns(state, [task.id]);
   return task;
 }
 
+function changeWorkBoundary(state, task, data) {
+  assertActiveTask(state, task);
+  if (task.revision !== data.expectedRevision) fail(409, '任务已变化，请刷新后再设置功能范围。');
+  const feature = data.featureId == null ? null : findRow(state.features, data.featureId);
+  if (feature && feature.projectId !== task.projectId) fail(404, '该项目中不存在此功能。');
+  if (feature && (feature.kind !== 'feature' || state.features.some(node => node.parentId === feature.id))) {
+    fail(409, workBoundaryMessages.leaf);
+  }
+  const workScope = data.workScope === undefined ? task.workScope ?? '' : text(data.workScope, '本次修改范围', 1200, true);
+  const workKind = checkChoices(data.workKind ?? task.workKind ?? 'feature', ['feature', 'integration'], '任务类型');
+  if ((task.featureId ?? null) === (feature?.id ?? null) && (task.workScope ?? '') === workScope && (task.workKind ?? 'feature') === workKind) return task;
+  if (task.scopeHold) fail(409, '先确认新的委托范围，再修改功能与交付边界。');
+  if (hasUnsettledWork(state, new Set([task.id]))) fail(409, '请先在本机确认当前运行及接续均已停止。');
+  if (task.status === 'inbox') task.revision++;
+  else confirmTask(state, task, { expectedRevision: task.revision });
+  Object.assign(task, { featureId: feature?.id ?? null, workScope, workKind });
+  return task;
+}
+
 function correctTask(state, data) {
-  const allowed = ['id', 'expectedRevision', 'direction', 'reason', 'previousHandoffId', 'selectedMemoryIds'];
+  const allowed = ['id', 'expectedRevision', 'direction', 'reason', 'previousHandoffId', 'selectedMemoryIds', 'criteria', 'description', 'criterionRules', 'progressDeliveryId'];
   if (Object.keys(data).some((key) => !allowed.includes(key))) fail(400, '纠偏请求包含未知字段。');
   const task = findRow(state.tasks, data.id);
   assertCurrent(task, data.expectedRevision);
@@ -399,12 +463,20 @@ function correctTask(state, data) {
     const previousHandoff = findRow(state.handoffs, data.previousHandoffId);
     if (previousHandoff.taskId !== task.id || previousHandoff.projectId !== task.projectId) fail(404, '该任务中不存在此交接。');
     if (previousHandoff.revision !== fromRevision) fail(409, '上一交接已过期，请刷新任务状态。');
+    assertLatestHandoff(state, task, previousHandoff.id);
   }
   const direction = text(data.direction, '纠偏方向', 1600);
-  const reason = text(data.reason, '纠偏说明', 1200, true);
-  confirmTask(state, task, { expectedRevision: fromRevision });
+  const reason = text(data.reason, '纠偏说明', 2600, true);
+  let priorProgress;
+  if (data.progressDeliveryId) {
+    const delivery = findRow(state.deliveries, data.progressDeliveryId);
+    if (delivery.taskId !== task.id || delivery.projectId !== task.projectId || delivery.revision !== fromRevision ||
+        delivery.handoffId !== data.previousHandoffId) fail(409, '请从当前交接的回报中选择要带入的进展。');
+    priorProgress = { deliveryId: delivery.id, revision: delivery.revision, source: delivery.source, summary: delivery.summary, artifact: delivery.artifact };
+  }
+  confirmTask(state, task, { expectedRevision: fromRevision, description: data.description, criteria: data.criteria, criterionRules: data.criterionRules });
   const correction = record({ projectId: task.projectId, taskId: task.id, fromRevision, revision: task.revision, direction, reason,
-    ...(data.previousHandoffId ? { previousHandoffId: data.previousHandoffId } : {}), source: 'owner' });
+    ...(data.previousHandoffId ? { previousHandoffId: data.previousHandoffId } : {}), ...(priorProgress && { priorProgress }), source: 'owner' });
   state.corrections.push(correction);
   const handoff = createHandoff(state, task, data.selectedMemoryIds);
   return { task, handoff, correction };
@@ -413,7 +485,7 @@ function correctTask(state, data) {
 const workerActions = new Set(['run.claim', 'run.step', 'run.finish', 'run.fail']);
 const agentActions = new Set(['delivery.submit', 'direction.report']);
 
-function createCandidate(state, delivery, task) {
+function createCandidate(state, delivery, task, { activate = true } = {}) {
   assertActiveTask(state, task);
   assertCurrent(task, delivery.revision);
   if (!delivery.artifact) fail(409, '此交付只有报告，附上有效产物后才能建立候选。');
@@ -424,8 +496,10 @@ function createCandidate(state, delivery, task) {
     digest: digest(delivery.artifact), status: 'pending', decisions: [], label: `RC${state.candidates.filter((item) => item.taskId === task.id).length + 1}` });
   candidate.gate = evaluate(state, candidate, task);
   state.candidates.push(candidate);
-  task.currentCandidateId = candidate.id;
-  task.status = 'delivered';
+  if (activate) {
+    task.currentCandidateId = candidate.id;
+    task.status = 'delivered';
+  }
   return candidate;
 }
 
@@ -437,8 +511,24 @@ export function applyAction(state, action, data, actor, options = {}) {
   let result;
   switch (action) {
     case 'project.create': {
-      result = record({ name: text(data.name, '项目名称', 100), type: text(data.type, '项目类型', 60, true) || '个人项目', description: text(data.description, '项目简介', 1500, true) });
+      const structure = checkChoices(data.structureMode ?? 'simple', ['simple', 'modular'], '项目推进方式');
+      result = record({ name: text(data.name, '项目名称', 100), type: text(data.type, '项目类型', 60, true) || '个人项目', description: text(data.description, '项目简介', 1500, true),
+        ...(structure === 'modular' && { structureMode: structure }) });
       state.projects.push(result);
+      break;
+    }
+    case 'project.enableModular': {
+      const project = findRow(state.projects, data.id);
+      assertActiveProject(project);
+      if (project.onboardingExample) fail(409, '请在自己的项目使用按功能推进。');
+      if (project.structureMode === 'modular') { result = { ...project, duplicate: true }; break; }
+      if (data.expectedManagementRevision !== (project.managementRevision ?? 0)) fail(409, '项目已变化，请刷新后再启用。');
+      if (hasUnsettledWork(state, new Set(state.tasks.filter(task => task.projectId === project.id).map(task => task.id)))) {
+        fail(409, '请先在本机确认项目中的运行均已停止。');
+      }
+      project.structureMode = 'modular';
+      project.managementRevision = (project.managementRevision ?? 0) + 1;
+      result = project;
       break;
     }
     case 'project.rename': result = renameProject(findRow(state.projects, data.id), data, text(data.name, '项目名称', 100)); break;
@@ -465,25 +555,61 @@ export function applyAction(state, action, data, actor, options = {}) {
       const feature = data.featureId == null ? null : findRow(state.features, data.featureId);
       if (feature && feature.projectId !== project.id) fail(404, '该项目中不存在此功能。');
       const items = criteria(data.criteria);
+      const workScope = text(data.workScope, '本次修改范围', 1200, true);
+      const workKind = checkChoices(data.workKind ?? 'feature', ['feature', 'integration'], '任务类型');
       result = record({ projectId: project.id, title: text(data.title, '任务标题', 140),
         description: text(data.description, '任务说明', 4000, true), criteria: items, baselineRef: reference(data.baselineRef),
         ...(feature ? { featureId: feature.id } : {}),
+        ...(project.structureMode === 'modular' && { workScope, workKind }),
         criterionRules: criterionRules(data.criterionRules ?? [], items), status: 'inbox', revision: 1, scopeHold: false, history: [] });
       state.tasks.push(result);
       break;
     }
     case 'task.confirm': result = confirmTask(state, findRow(state.tasks, data.id), data); break;
     case 'task.correct': result = correctTask(state, data); break;
+    case 'task.setFeature': {
+      const task = findRow(state.tasks, data.id);
+      result = findRow(state.projects, task.projectId).structureMode === 'modular'
+        ? changeWorkBoundary(state, task, data) : handleFeature(state, action, data);
+      break;
+    }
     case 'handoff.create': result = createHandoff(state, findRow(state.tasks, data.taskId), data.selectedMemoryIds); break;
     case 'delivery.submit': result = submitDelivery(state, data, actor); break;
+    case 'delivery.receive': {
+      if (actor.name !== 'owner') fail(404, '操作不可用。');
+      const delivery = applyAction(state, 'delivery.submit', data, actor, options);
+      const task = findRow(state.tasks, delivery.taskId);
+      let candidate = state.candidates.find((item) => item.deliveryId === delivery.id);
+      if (!candidate && !delivery.duplicate && delivery.artifact && !task.currentCandidateId && !taskHasActiveRun(state, task)) {
+        candidate = applyAction(state, 'candidate.create', { deliveryId: delivery.id }, actor, options);
+      }
+      result = { id: delivery.id, candidateId: candidate && candidate.id === task.currentCandidateId ? candidate.id : null,
+        duplicate: delivery.duplicate ?? false };
+      break;
+    }
     case 'direction.report': result = reportDirection(state, data, actor); break;
     case 'candidate.create': {
       const delivery = findRow(state.deliveries, data.deliveryId);
       const task = findRow(state.tasks, delivery.taskId);
+      const prior = state.candidates.find((item) => item.deliveryId === delivery.id);
+      const selecting = Object.hasOwn(data, 'expectedCandidateId');
+      if (selecting) {
+        if (actor.name !== 'owner') fail(404, '操作不可用。');
+        if ((task.currentCandidateId ?? null) !== data.expectedCandidateId) fail(409, '当前验收版本已变化，请刷新后再选择。');
+        if (['accepted', 'needs_changes'].includes(task.status) || (prior && prior.status !== 'pending')) {
+          fail(409, '这轮已有验收决定。请开始新一轮。');
+        }
+      }
+      if (!prior || selecting) {
+        assertWorkBoundary(state, task, findRow(state.handoffs, delivery.handoffId));
+        assertLatestHandoff(state, task, delivery.handoffId);
+        if (taskHasActiveRun(state, task)) fail(409, '当前任务仍在运行，请等运行结束后再开始验收。');
+      }
       if (state.codexRuns.some((item) => item.reportId === delivery.reportId && item.handoffId === delivery.handoffId && item.status !== 'succeeded')) {
         fail(409, '受管交付需要完成提交和测试复核后才能建立候选。');
       }
       result = createCandidate(state, delivery, task);
+      if (selecting && prior) task.currentCandidateId = result.id;
       break;
     }
     case 'candidate.check': {
@@ -492,8 +618,12 @@ export function applyAction(state, action, data, actor, options = {}) {
       const { content } = findRow(state.deliveries, candidate.deliveryId).artifact;
       if (!content) fail(409, '这份候选是引用产物，需记录人工验证。');
       const results = [content.showHints, content.theme === 'light'];
+      const observations = [
+        '预期显示操作提示，实际' + (content.showHints ? '已显示。' : '未显示。'),
+        '预期保留浅色主题，实际是' + (content.theme === 'light' ? '浅色。' : '深色。'),
+      ];
       const entries = fixtureCriteria.map((criterion, index) => record({ candidateId: candidate.id, criterion,
-        result: results[index] ? 'pass' : 'fail', notes: '内置配置检查 v1', source: 'local_check', environment: 'local-fixture' }));
+        result: results[index] ? 'pass' : 'fail', notes: observations[index], source: 'local_check', environment: 'local-fixture' }));
       result = addEvidence(state, candidate, task, entries);
       break;
     }
@@ -516,6 +646,8 @@ export function applyAction(state, action, data, actor, options = {}) {
       if (decision === 'accept') {
         assertTaskDependencies(state, task);
         const delivery = findRow(state.deliveries, candidate.deliveryId);
+        if (candidate.status === 'pending') assertWorkBoundary(state, task, findRow(state.handoffs, delivery.handoffId));
+        if (candidate.status === 'pending' && latestTaskHandoff(state, task)) assertLatestHandoff(state, task, delivery.handoffId);
         assertHandoffDependencies(state, task, findRow(state.handoffs, delivery.handoffId));
       }
       const gate = evaluate(state, candidate, task, options.verifiedAttachmentIds);
@@ -629,7 +761,7 @@ export function applyAction(state, action, data, actor, options = {}) {
       const report = submitDelivery(state, { handoffId: run.handoffId, projectId: run.projectId, taskId: run.taskId,
         revision: run.revision, inputDigest: run.handoffDigest, reportId: run.id,
         summary: `${run.mode === 'fixture' ? '模拟编排' : '本机模型'}\n${builder.summary}\n审查意见：${reviewer.summary}`.slice(0, 4000), artifact: builder.artifact },
-      { name: run.mode === 'fixture' ? 'fixture_agent_claim' : 'local_agent_claim', id: run.id });
+      { name: run.mode === 'fixture' ? 'fixture_agent_claim' : 'local_agent_claim', id: run.id, reportId: run.id });
       run.status = 'succeeded';
       run.deliveryId = report.id;
       delete run.attemptToken;
@@ -666,7 +798,7 @@ export function applyAction(state, action, data, actor, options = {}) {
       if (action.startsWith('codex.')) {
         result = manageCodexRun(state, action, data, actor, {
           fail, findRow, record, assertCurrent, assertDependencies: assertTaskDependencies, assertHandoffDependencies,
-          createHandoff, createGrant, createCandidate, evaluate, refreshCandidateGate,
+          createHandoff, createGrant, createCandidate, latestTaskHandoff, assertWorkBoundary, evaluate, refreshCandidateGate,
         }, options);
       } else if (action.startsWith('onboarding.')) {
         if (actor.name !== 'owner') fail(404, '操作不可用。');

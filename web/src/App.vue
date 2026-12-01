@@ -11,7 +11,7 @@ import TaskChecks from './TaskChecks.vue'
 import HomeOverview from './HomeOverview.vue'
 import AiConnectionHelp from './AiConnectionHelp.vue'
 import { parseManualDelivery } from '../../src/delivery-json.mjs'
-import { handoffWorkOrder, manualHandoffInstructions } from './handoff-view'
+import { handoffWorkOrder, localFileArtifact, localFileDelivery, manualHandoffInstructions } from './handoff-view'
 import { projectProgress, sortProjectActions, taskProgress } from './workspace-view'
 
 const navigation = [
@@ -71,6 +71,7 @@ const mobileLayout = window.matchMedia('(max-width: 825px)')
 const notice = ref('')
 const form = ref(null)
 const formError = ref('')
+const matchedFileIds = new Set()
 const busy = ref(false)
 const memoryQuery = ref('')
 const taskQuery = ref('')
@@ -101,7 +102,10 @@ const exampleTask = computed(() => {
 })
 const featuresById = computed(() => new Map(data.value.features.map(item => [item.id, item])))
 const taskFeature = computed(() => featuresById.value.get(task.value?.featureId))
-const taskFeatureOptions = computed(() => data.value.features.filter(item => item.projectId === task.value?.projectId))
+const parentFeatures = computed(() => new Set(data.value.features.map(item => item.parentId)))
+const isAssignableFeature = item => item?.kind === 'feature' && !parentFeatures.value.has(item.id)
+const taskFeatureOptions = computed(() => data.value.features.filter(item => item.projectId === task.value?.projectId &&
+  (taskProject.value?.structureMode !== 'modular' || isAssignableFeature(item))))
 const sourceEngagement = computed(() => data.value.engagements.find(item => item.id === task.value?.engagementId))
 const idea = computed(() => data.value.ideas.find(item => item.id === route.value.id))
 const opportunity = computed(() => data.value.opportunities.find(item => item.id === route.value.id))
@@ -129,11 +133,33 @@ const workspaceTasks = computed(() => {
 })
 const projectTaskEntries = computed(() => projectTasks.value.map(item => workspaceTasks.value.get(item.id)).filter(Boolean))
 const projectActions = computed(() => sortProjectActions(projectTaskEntries.value))
+const taskSearchQuery = computed(() => taskQuery.value.trim().toLowerCase())
+const taskHistoryHits = computed(() => {
+  const query = taskSearchQuery.value
+  const hits = new Map()
+  if (!query || !project.value) return hits
+  const collect = (taskId, values) => {
+    if (hits.has(taskId)) return
+    for (const value of values) {
+      const index = value?.toLowerCase().indexOf(query) ?? -1
+      if (index < 0) continue
+      const start = Math.max(0, index - 23)
+      const end = Math.min(value.length, index + query.length + 28)
+      hits.set(taskId, (start ? '…' : '') + value.slice(start, end) + (end < value.length ? '…' : ''))
+      break
+    }
+  }
+  const belongs = item => item.projectId === project.value.id
+  for (const item of data.value.deliveries.slice().reverse().filter(belongs)) collect(item.taskId, [item.summary, item.artifact?.label, item.artifact?.commit])
+  for (const item of data.value.candidates.slice().reverse().filter(belongs)) collect(item.taskId, item.decisions.slice().reverse().map(entry => entry.reason))
+  return hits
+})
 const matchingTaskIds = computed(() => {
-  const query = taskQuery.value.trim().toLowerCase()
+  const query = taskSearchQuery.value
   if (!query) return null
-  return new Set(projectTasks.value.filter(item => [item.title, featuresById.value.get(item.featureId)?.name,
-    workflowByTask.value.get(item.id)?.label, ...(item.criteria ?? [])].some(value => value?.toLowerCase().includes(query))).map(item => item.id))
+  return new Set(projectTasks.value.filter(item => [item.title, featureLabel(featuresById.value.get(item.featureId)), item.workScope,
+    workflowByTask.value.get(item.id)?.label, ...(item.criteria ?? [])].some(value => value?.toLowerCase().includes(query)) ||
+    taskHistoryHits.value.has(item.id)).map(item => item.id))
 })
 const matchingInactive = computed(() => inactiveTasks.value.filter(task => !matchingTaskIds.value || matchingTaskIds.value.has(task.id)))
 const projectTaskGroups = computed(() => [
@@ -173,7 +199,8 @@ const managedCorrectionRequired = computed(() => Boolean(managedRun.value && (ta
 const followThroughTask = computed(() => data.value.tasks.find(item => item.id === managedRun.value?.followThrough?.taskId && item.projectId === task.value?.projectId))
 const uncertainRun = computed(() => data.value.codexRuns.find(item => item.uncertain))
 const blockingCodexTask = computed(() => data.value.tasks.find(item => item.id === uncertainRun.value?.taskId && item.id !== task.value?.id))
-const taskBlocked = computed(() => Boolean(task.value?.scopeHold || taskWorkflow.value?.unmetDependencyIds?.length || taskWorkflow.value?.stage === 'dependency_changed'))
+const taskBlocked = computed(() => Boolean(task.value?.scopeHold || taskWorkflow.value?.unmetDependencyIds?.length ||
+  taskWorkflow.value?.stage === 'dependency_changed' || taskWorkflow.value?.boundaryIssue))
 const canStartManaged = computed(() => Boolean(data.value.codexEnabled && task.value && !taskProject.value?.onboardingExample && !taskBlocked.value && !managedRun.value && !uncertainRun.value &&
   ['ready_to_handoff', 'waiting'].includes(taskWorkflow.value?.stage) && !taskWorkflow.value?.deliveryId))
 const taskPlanPlacements = computed(() => {
@@ -239,9 +266,32 @@ const journeyStep = computed(() => {
 })
 const taskReviewDeliveryId = computed(() =>
   taskCandidates.value.find(candidate => candidate.id === taskWorkflow.value?.candidateId)?.deliveryId ?? taskWorkflow.value?.deliveryId)
+const aiConnection = ref(null)
+const copiedHandoffId = ref('')
+function markInstructionsCopied() {
+  copiedHandoffId.value = currentHandoff.value?.id || ''
+}
 const taskNextAction = computed(() => {
   const view = taskWorkflow.value
   if (!view) return null
+  if (!task.value.scopeHold) {
+    if (view.boundaryIssue === 'leaf' || view.boundaryIssue === 'scope') return {
+      label: taskFeatureOptions.value.length ? '确定这次只做什么' : '去功能地图拆分',
+      text: view.boundaryIssue === 'leaf' ? '先选一项可以单独验收的功能。' : '写清这次只改什么，再交给 AI。',
+      run: chooseTaskFeature,
+    }
+    if (view.boundaryIssue === 'integration') return {
+      label: '设置联调前置', text: '在项目计划里加上至少两个不同功能的前置任务，然后生效计划。',
+      run: () => navigate('projects', 'project', task.value.projectId, 'planning'),
+    }
+    if (view.boundaryIssue === 'changed') return {
+      label: '确认新修订', text: '功能边界已变化。请核对要求后生成新的任务说明。',
+      run: confirmTask,
+    }
+  }
+  if (view.stage === 'draft' && !task.value.criteria.length) {
+    return { label: '补完成标准', text: '写一项你能亲自检查的结果，就可以交给 AI。', run: confirmTask }
+  }
   if (exampleTask.value && view.stage === 'needs_changes') return {
     label: '重新模拟交付', text: '沿用示例要求，生成新一轮检查供你验收。',
     run: async () => {
@@ -249,11 +299,19 @@ const taskNextAction = computed(() => {
       if (result) { await nextTick(); focusPanel(`candidate-${result.candidateId}`) }
     },
   }
+  if (view.stage === 'needs_changes' && currentHandoff.value) {
+    return { label: '确认修改要求', run: correctTask }
+  }
   if (view.stage === 'accepted') {
     if (exampleTask.value) return { label: '创建自己的项目', run: createProject }
     const next = nextEligibleTask.value
     if (next) return { label: '打开下一项任务', text: next.title, run: () => navigate('projects', 'task', next.id) }
     return { label: '返回项目', run: () => navigate('projects', 'project', task.value.projectId) }
+  }
+  const newer = view.candidateId && !taskBlocked.value && taskDeliveries.value.findLast(isUnselectedReport)
+  if (newer && !['accepted', 'needs_changes'].includes(task.value.status)) return {
+    label: '查看新回报', text: '收到新回报，当前仍在核对原先选中的版本。',
+    run: () => focusPanel(`delivery-${newer.id}`),
   }
   if (view.nextTarget !== 'handoff') return null
   if (canSimulate.value) return { label: '模拟 AI 交付', text: '本机模拟，无需连接 AI。', run: simulateExample }
@@ -275,6 +333,15 @@ const taskNextAction = computed(() => {
   }
   if (!currentHandoff.value && !canStartManaged.value) {
     return { label: '准备任务说明', run: createHandoff }
+  }
+  if (currentHandoff.value && !canStartManaged.value) {
+    if (copiedHandoffId.value === currentHandoff.value.id) {
+      return { label: '带回 AI 的结果', run: () => submitDelivery(currentHandoff.value) }
+    }
+    return { label: '把说明复制给 AI', run: () => {
+      focusPanel('task-connection')
+      aiConnection.value?.copyInstructions()
+    } }
   }
   return {
     label: currentHandoff.value ? '打开任务说明' : '交给 AI',
@@ -318,6 +385,11 @@ watch(() => [route.value.focus, project.value?.id], async ([focus, id]) => {
   await nextTick()
   focusPanel('project-planning')
 })
+watch(() => [route.value.focus, task.value?.id], async ([focus, id]) => {
+  if (focus !== 'handoff' || !id) return
+  await nextTick()
+  focusPanel('task-connection')
+})
 function formatTime(value) {
   const date = new Date(value)
   return value && !Number.isNaN(+date) ? new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date) : ''
@@ -326,7 +398,7 @@ function candidateStatus(candidate) {
   return candidate.status === 'pending' ? candidate.gate?.status || 'insufficient' : candidate.status
 }
 function isCurrentCandidate(candidate) {
-  return !task.value.scopeHold && task.value.revision === candidate.revision && task.value.currentCandidateId === candidate.id
+  return taskWorkflow.value?.candidateId === candidate.id
 }
 function candidateChecks(candidate) {
   if (!isCurrentCandidate(candidate)) return []
@@ -347,6 +419,7 @@ function needsCheckAttachment(check, candidate) {
 }
 function checkActionLabel(check, candidate) {
   const current = candidate && isCurrentCandidate(candidate)
+  if (current && check.status === 'failed' && check.source === 'local_check' && isExampleFixture(candidate)) return '按这项退回'
   const run = checkRun(check)
   switch (check.nextAction) {
     case 'resume':
@@ -365,7 +438,9 @@ function checkActionLabel(check, candidate) {
   }
 }
 function followCheckAction(check, candidate) {
-  if (!checkActionLabel(check, candidate)) return
+  const actionLabel = checkActionLabel(check, candidate)
+  if (!actionLabel) return
+  if (actionLabel === '按这项退回') return decideCandidate(candidate, 'return', check.reason)
   switch (check.nextAction) {
     case 'resume': resumeManagedCodex(checkRun(check)); break
     case 'review':
@@ -385,6 +460,30 @@ function followCheckAction(check, candidate) {
 }
 function managedVerificationPending(delivery) {
   return Boolean(delivery && data.value.codexRuns.some(run => run.handoffId === delivery.handoffId && run.reportId === delivery.reportId && run.status !== 'succeeded'))
+}
+
+function isUnselectedReport(delivery) {
+  return delivery.id !== taskReviewDeliveryId.value && delivery.handoffId === currentHandoff.value?.id &&
+    delivery.artifact && !managedVerificationPending(delivery) && !taskCandidates.value.some(candidate => candidate.deliveryId === delivery.id)
+}
+function alternateDeliveryLabel(delivery) {
+  if (isUnselectedReport(delivery)) return ['accepted', 'needs_changes'].includes(task.value.status) ? '本轮未选用' : '新回报 · 待选择'
+  return `历史交付 · 修订 ${delivery.revision}`
+}
+function deliveryLabel(delivery) {
+  const name = delivery.artifact?.label || delivery.summary?.slice(0, 48) || '交付报告'
+  const version = delivery.artifact?.commit || delivery.artifact?.sha256
+  return version ? name + ' · ' + version.slice(0, 8) : name
+}
+async function reviewSelectedDelivery(delivery) {
+  const candidate = await quick('candidate.create', { deliveryId: delivery.id, expectedCandidateId: task.value.currentCandidateId ?? null }, '已切到这份结果，请核对验收证据')
+  if (candidate) {
+    await nextTick()
+    focusPanel(`candidate-${candidate.id}`)
+  }
+}
+function verifiedManagedDelivery(delivery) {
+  return data.value.codexRuns.some(run => run.status === 'succeeded' && run.deliveryId === delivery.id && run.verification?.deliveryId === delivery.id)
 }
 
 function workflowDeliveryPending(view) {
@@ -408,6 +507,7 @@ async function api(path, body) {
   if (!response.ok) {
     const error = new Error(result?.message || result?.error?.message || (typeof result?.error === 'string' && result.error) || (response.status === 401 ? '请先登录工作区。' : `请求失败（${response.status}）。`))
     error.status = response.status
+    error.code = result?.code
     throw error
   }
   return result
@@ -464,7 +564,7 @@ async function quick(name, payload, okMessage) {
   }
 }
 function openForm(title, fields, submit, options = {}) {
-  lastTrigger = document.activeElement
+  if (!form.value) lastTrigger = document.activeElement
   formError.value = ''
   form.value = { title, fields, submit, ...options }
 }
@@ -478,8 +578,13 @@ async function submitForm(values) {
   busy.value = true
   formError.value = ''
   try {
-    await form.value.submit(values)
+    const { submit, afterSubmit } = form.value
+    const result = await submit(values)
     closeForm()
+    if (afterSubmit) {
+      await nextTick()
+      afterSubmit(result)
+    }
   } catch (error) {
     formError.value = error.message
     if (error.status === 401) auth.value = 'locked'
@@ -812,20 +917,25 @@ function createProject() {
   openForm('创建项目', [
     input('name', '项目叫什么？', { placeholder: '例如：我的账单整理器' }),
     words('goal', '你想做成什么？', { placeholder: '例如：导入账单时，重复记录只算一笔。', hint: '项目目标会写进给 AI 的任务说明。', rows: 2 }),
+    select('structureMode', '项目怎么推进？', [
+      { value: 'simple', label: '简单项目 · 直接建任务' },
+      { value: 'modular', label: '大项目 · 先按功能拆开' },
+    ], { value: 'simple' }),
     input('taskTitle', '第一件要做的事', { required: false, advanced: true, placeholder: '例如：修复重复导入' }),
     words('criterion', '怎么知道这件事做完了？', { required: false, advanced: true, rows: 2 }),
   ], async fields => {
     const record = await action('onboarding.createProject', fields, '项目已创建')
-    navigate('projects', record.taskId ? 'task' : 'project', record.taskId ?? record.projectId)
+    if (fields.structureMode === 'modular') navigate('projects', 'project', record.projectId, '~map')
+    else navigate('projects', record.taskId ? 'task' : 'project', record.taskId ?? record.projectId)
   }, { submitLabel: '创建项目', advancedLabel: '同时添加第一项任务' })
 }
 async function openExample() {
   const result = await quick('onboarding.openExample', {})
-  if (result) navigate('projects', 'project', result.projectId)
+  if (result) navigate('projects', 'task', result.taskId)
 }
 async function simulateExample() {
   if (!exampleTask.value) return
-  const result = await quick('onboarding.simulateExampleDelivery', { taskId: task.value.id }, '示例结果已准备，可以查看验收')
+  const result = await quick('onboarding.simulateExampleDelivery', { taskId: task.value.id, practice: true }, '示例结果已准备，可以查看验收')
   if (result) {
     await nextTick()
     focusPanel(`candidate-${result.candidateId}`)
@@ -847,15 +957,28 @@ function addMemory(prior) {
 }
 function createTask(feature = null) {
   const projectId = project.value.id
+  const modular = project.value.structureMode === 'modular'
   openForm('添加任务', [
     input('title', '想让 AI 做什么？', { placeholder: '例如：修复账单重复导入' }),
-    words('criteria', '怎么知道做完了？', { hint: '如果有多项要求，每行写一项。', placeholder: '例如：重复导入时，同一笔账单只出现一次。' }),
+    ...(modular ? boundaryFields(projectId, { featureId: feature?.id }) : []),
+    words('criteria', '怎么知道做完了？', { required: false, hint: '可以先保存草稿，交给 AI 前再补。', placeholder: '例如：导入同一文件两次，列表里仍只有一条记录。' }),
     words('description', '补充背景和限制', { required: false, advanced: true }),
     input('baselineRef', '代码基线 Git SHA', { required: false, advanced: true, hint: '完整的 commit SHA。QJH DevHub 只记录引用。' }),
-  ], async fields => {
-    const record = await action('task.create', { projectId, ...(feature && { featureId: feature.id }), ...fields, criteria: lines(fields.criteria) }, '任务草稿已保存')
+  ], async ({ featureId, ...fields }) => {
+    const record = await action('task.create', { projectId, featureId: modular ? featureId === 'none' ? null : featureId : feature?.id,
+      ...fields, criteria: lines(fields.criteria) }, '任务草稿已保存')
     navigate('projects', 'task', record.id)
   }, { description: feature ? `关联功能 · ${featureLabel(feature)}` : '', submitLabel: '保存任务' })
+}
+function enableModular() {
+  const item = project.value
+  openForm('改为按功能推进', [], async () => {
+    await action('project.enableModular', { id: item.id, expectedManagementRevision: item.managementRevision ?? 0 }, '已启用按功能推进')
+    navigate('projects', 'project', item.id, '~map')
+  }, {
+    description: '以后每次交接都要选一项具体功能，写清修改范围。已有交付保留，继续执行时请重新确认范围。',
+    submitLabel: '启用并打开功能地图',
+  })
 }
 function manageActivity(item, kind, activity) {
   const target = kind === 'project' ? '项目' : '任务'
@@ -880,34 +1003,75 @@ function renameDraft() {
   { submitLabel: '保存标题' })
 }
 function oldHandoff(item) {
-  return item.revision !== task.value.revision || (item.handoffEpoch ?? 0) !== (task.value.handoffEpoch ?? 0)
+  return item.id !== currentHandoff.value?.id
 }
 function confirmTask() {
   const record = task.value
+  const scopeEvidence = record.scopeHold && record.criterionRules?.length ? [
+    select('changedRules', '被新范围替换的验收条目', [
+      { value: 'preserve', label: '保留原条目及其证据条件' },
+      { value: 'remove', label: '明确移除已被替换条目的证据条件' },
+    ], { value: 'preserve' }),
+  ] : []
   openForm('确认任务要求', [
     input('title', '任务标题', { value: record.title }),
-    words('criteria', '怎么知道做完了？', { value: (record.pendingCommercialScope?.criteria ?? record.criteria ?? []).join('\n'), hint: '每行写一项可以检查的结果。' }),
+    words('criteria', '怎么知道做完了？', { value: (record.pendingCommercialScope?.criteria ?? record.criteria ?? []).join('\n'), hint: '写清怎么操作、会看到什么。每行一项。', placeholder: '例如：导入同一文件两次，列表里仍只有一条记录。' }),
+    ...scopeEvidence,
     words('description', '补充背景和限制', { value: record.pendingCommercialScope?.scope ?? record.description, required: false, advanced: true }),
     input('baselineRef', '代码基线 Git SHA', { required: false, value: record.baselineRef || '', advanced: true }),
-  ], fields => action('task.confirm', { id: record.id, expectedRevision: record.revision, ...fields, criteria: lines(fields.criteria) }, '任务修订已确认'),
-  { description: record.status === 'inbox' ? '' : '保存后生成新修订，旧结果保留在历史中。', submitLabel: '确认任务' })
+  ], ({ changedRules, ...fields }) => {
+    const criteria = lines(fields.criteria)
+    const criterionRules = changedRules === 'remove' ? record.criterionRules.filter(rule => criteria.includes(rule.criterion)) : undefined
+    return action('task.confirm', { id: record.id, expectedRevision: record.revision, ...fields, criteria, criterionRules }, '任务修订已确认')
+  },
+  { description: record.status === 'inbox' ? '' : '保存后生成新修订。要保留上一轮的接续方向和资料，请用「调整方向」。', submitLabel: '确认任务' })
+}
+function continuingMemory(handoff) {
+  const selected = new Set(handoff?.selectedContext?.map(item => item.id))
+  return select('selectedMemoryIds', '随新交接分享的项目资料', shareableMemory.value.map(item => ({ value: item.id, label: item.title })),
+    { multiple: true, value: shareableMemory.value.filter(item => selected.has(item.id)).map(item => item.id),
+      required: false, hint: '上次选中且仍有效的资料已预选，提交前可以取消。' })
 }
 function correctTask() {
   const record = task.value
-  const previousHandoffId = currentHandoff.value?.id
+  const returning = record.status === 'needs_changes'
+  const previousHandoff = currentHandoff.value
+  const previousHandoffId = previousHandoff?.id
+  const previousDirection = previousHandoff?.correction?.direction || (returning ? '按退回意见修正，保留其他已确认要求。' : '')
+  const selectedCandidate = taskCandidates.value.find(item => item.id === record.currentCandidateId)
+  const relevantReports = taskDeliveries.value.filter(item => item.handoffId === previousHandoffId).slice().reverse()
+  const selectedReport = relevantReports.find(item => item.id === selectedCandidate?.deliveryId)
+  const earlierReports = selectedReport ? [selectedReport, ...relevantReports.filter(item => item.id !== selectedReport.id)] : relevantReports
+  const returnedReason = returning ? selectedCandidate?.decisions.at(-1)?.reason : ''
   const fields = [
-    words('direction', 'AI 接下来应该怎么做', { placeholder: '例如：只修正去重逻辑，保留导入页面。' }),
-    words('reason', '告诉 AI 调整的原因', { required: false }),
+    words('direction', '给接手 AI 的当前方向', { value: previousDirection, rows: 4, hint: '保留仍适用的决定，改掉过时要求。可以写下已确认的进展和卡点。',
+      placeholder: '例如：按账单编号去重保留不变，只重做预览。已跑 CSV 导入，微信真机待核对。' }),
+    words('criteria', '这轮怎么确认做完？', { value: record.criteria.join('\n'), hint: '修改与新方向冲突的标准，每行一项。' }),
+    words('description', '任务背景和限制', { value: record.description, required: false, advanced: !record.description }),
+    words('reason', returning ? '带给 AI 的退回意见' : '告诉 AI 调整的原因', { value: returnedReason, required: false, advanced: !returning }),
   ]
-  if (shareableMemory.value.length) {
-    fields.push(select('selectedMemoryIds', '随新交接分享的项目资料', shareableMemory.value.map(item => ({ value: item.id, label: item.title })),
-      { multiple: true, value: [], required: false, hint: '选中的资料正文和来源会进入新交接。' }))
+  if (earlierReports.length) {
+    fields.push(select('progressDeliveryId', '上一轮回报', [
+      { value: 'omit', label: '不放入这次交接' },
+      ...earlierReports.map(item => {
+        const status = item.id === selectedReport?.id
+          ? ({ accepted: '已验收', needs_changes: '已退回' }[record.status] || '正在核对')
+          : '其他回报'
+        const artifactLabel = item.artifact?.label || item.artifact?.commit?.slice(0, 12)
+        return { value: item.id, label: status + ' · ' + (artifactLabel || item.summary.slice(0, 70)) }
+      }),
+    ], { value: 'omit', advanced: true }))
   }
-  openForm('调整 AI 的执行方向', fields, values => action('task.correct', {
-    id: record.id, expectedRevision: record.revision, ...(previousHandoffId && { previousHandoffId }), ...values,
+  if (shareableMemory.value.length) {
+    fields.push(continuingMemory(previousHandoff))
+  }
+  openForm(returning ? '确认修改要求' : '调整 AI 的执行方向', fields, ({ progressDeliveryId, ...values }) => action('task.correct', {
+    id: record.id, expectedRevision: record.revision, ...(previousHandoffId && { previousHandoffId }), ...values, criteria: lines(values.criteria),
+    ...(progressDeliveryId && progressDeliveryId !== 'omit' && { progressDeliveryId }),
   }, '方向已更新，新交接已准备'), {
-    description: `调整将写入修订 ${record.revision + 1} 的新交接，旧授权失效。若外部 Codex 仍在运行，请先在 Codex 中暂停。`,
+    description: `调整将写入修订 ${record.revision + 1} 的新交接，旧授权失效。若外部 AI 仍在运行，请先在原客户端暂停。`,
     submitLabel: '确认方向并准备继续',
+    afterSubmit: () => focusPanel('task-connection'),
   })
 }
 function focusPanel(id) {
@@ -982,8 +1146,28 @@ function featureLabel(node) {
   }
   return names.join(' / ')
 }
+function boundaryFields(projectId, record) {
+  const choices = data.value.features.filter(node => node.projectId === projectId && isAssignableFeature(node))
+  return [
+    select('featureId', '这次做哪项功能？', [
+      { value: 'none', label: '稍后选择，先保存' },
+      ...choices.map(node => ({ value: node.id, label: featureLabel(node) })),
+    ], { value: choices.some(node => node.id === record.featureId) ? record.featureId : 'none' }),
+    words('workScope', '这次只改什么？', { value: record.workScope || '', required: false, rows: 2, placeholder: '例如：只修复课表改期后旧课残留。保留其他班级和个人课程。' }),
+    select('workKind', '任务类型', [
+      { value: 'feature', label: '实现或修复一项功能' },
+      { value: 'integration', label: '联调多个已拆开的功能' },
+    ], { value: record.workKind || 'feature', advanced: true }),
+  ]
+}
 function chooseTaskFeature() {
   const current = task.value
+  if (taskProject.value.structureMode === 'modular') {
+    if (!taskFeatureOptions.value.length) return navigate('projects', 'project', current.projectId, '~map')
+    return openForm('确定这次只做什么', boundaryFields(current.projectId, current), values =>
+      action('task.setFeature', { id: current.id, expectedRevision: current.revision, ...values, featureId: values.featureId === 'none' ? null : values.featureId }, '功能与范围已保存'),
+    { description: current.status !== 'inbox' ? '修改范围会开始新修订，已有交接和验收证据可以从历史查看。' : '', submitLabel: '保存功能与范围' })
+  }
   const options = [{ value: 'none', label: '解除关联' }, ...taskFeatureOptions.value.map(node => ({ value: node.id, label: featureLabel(node) }))]
   openForm('选择任务对应的功能', [select('featureId', '功能条目', options, { value: current.featureId || 'none' })], values =>
     action('task.setFeature', { id: current.id, featureId: values.featureId === 'none' ? null : values.featureId }, '已更新任务所属功能'),
@@ -991,7 +1175,9 @@ function chooseTaskFeature() {
 }
 function changeCriterionRule() {
   const record = task.value
-  const evidenceSources = [{ value: 'owner_observation', label: evidenceSourceLabels.owner_observation }]
+  const prior = currentHandoff.value
+  const correction = prior?.correction
+  const evidenceSources = [{ value: 'default', label: '通用证据（取消专门条件）' }, { value: 'owner_observation', label: evidenceSourceLabels.owner_observation }]
   if (record.fixture) evidenceSources.push({ value: 'local_check', label: evidenceSourceLabels.local_check })
   const allowManaged = data.value.codexEnabled && !record.fixture && !taskProject.value?.onboardingExample
   if (allowManaged) evidenceSources.push({ value: managedEvidenceSource, label: `${evidenceSourceLabels[managedEvidenceSource]}（${managedEvidenceEnvironment}）` })
@@ -1000,11 +1186,17 @@ function changeCriterionRule() {
     select('source', '要求的证据来源', evidenceSources, { value: 'owner_observation' }),
     input('environment', '要求的验证环境', { value: 'desktop-review', hint: allowManaged ? '受管测试使用 windows-mxc。' : record.fixture ? '合成内置检查使用 local-fixture。' : '' }),
     select('requiresAttachment', '需要证据附件', [{ value: 'no', label: '按观察结果验收' }, { value: 'yes', label: '必须附证据文件' }], { value: 'no', hint: allowManaged ? '人工和合成证据可要求附件，受管测试采用原有运行回执。' : '' }),
-  ], fields => {
+    ...(correction && shareableMemory.value.length ? [continuingMemory(prior)] : []),
+  ], ({ selectedMemoryIds, ...fields }) => {
     const isManaged = fields.source === managedEvidenceSource
     const rule = { ...fields, environment: isManaged ? managedEvidenceEnvironment : fields.environment, requiresAttachment: !isManaged && fields.requiresAttachment === 'yes' }
-    const criterionRules = [...(record.criterionRules || []).filter(item => item.criterion !== rule.criterion), rule]
-    return action('task.confirm', { id: record.id, expectedRevision: record.revision, criterionRules }, '验收证据条件已更新')
+    const criterionRules = (record.criterionRules || []).filter(item => item.criterion !== rule.criterion)
+    if (fields.source !== 'default') criterionRules.push(rule)
+    const payload = { id: record.id, expectedRevision: record.revision, criterionRules }
+    return correction
+      ? action('task.correct', { ...payload, previousHandoffId: prior.id, direction: correction.direction,
+        reason: correction.reason, selectedMemoryIds }, '证据条件和当前交接已更新')
+      : action('task.confirm', payload, '验收证据条件已更新')
   },
   { description: '保存将生成新任务修订。旧交接和旧候选仍可查。' })
 }
@@ -1033,16 +1225,55 @@ async function createHandoff() {
     if (record) await prepared()
   }
 }
-function submitDelivery(handoff, { replacement = false } = {}) {
-  openForm('带回 AI 的结果', [
-    input('report', 'AI 返回的报告', { type: 'file', placeholder: '在此粘贴完整 JSON，或选择报告文件。' }),
-  ], fields => {
+async function receiveReport(report) {
+  const result = await action('delivery.receive', report)
+  showNotice(result.candidateId ? '结果已保存，请核对验收证据' : '结果已保存')
+  return result
+}
+function focusReceivedDelivery(result) {
+  focusPanel(result.candidateId ? `candidate-${result.candidateId}` : `delivery-${result.id}`)
+}
+function registerResultFile(handoff) {
+  openForm('登记成品文件', [
+    input('file', '选择成品文件', { type: 'result-file', hint: '最多 50 MiB。文件内容留在本机，工作台只记录文件名和用于识别这份文件的摘要。' }),
+  ], async ({ file }) => receiveReport(await localFileDelivery(handoff, file)), {
+    submitLabel: '保存并核对结果', afterSubmit: focusReceivedDelivery,
+  })
+}
+function checkResultFile(delivery) {
+  openForm('核对手中的文件', [
+    input('file', '选择要核对的文件', { type: 'result-file' }),
+  ], async ({ file }) => {
+    const actual = await localFileArtifact(file)
+    if (actual.sha256 !== delivery.artifact.sha256) throw new Error('这个文件的内容与登记的版本不同。请重新选择要核对的文件。')
+    matchedFileIds.add(delivery.id)
+    showNotice('文件内容与登记版本一致。接下来请按完成标准核对。')
+  }, { submitLabel: '核对文件版本' })
+}
+function submitDelivery(handoff, priorReport = null) {
+  openForm(priorReport ? '补交产物报告' : '带回 AI 的结果', [
+    input('report', 'AI 返回的报告', { type: 'file', clipboard: true, placeholder: '粘贴 AI 回复，或选择报告文件。' }),
+  ], async fields => {
     const report = parseManualDelivery(fields.report)
-    if (report?.handoffId !== handoff.id) throw new Error('该报告未绑定到当前交接包。')
-    return action('delivery.submit', report, '报告已提交，等待复查')
+    if (report?.handoffId !== handoff.id) throw new Error('这份报告属于另一份任务说明。请打开当前任务说明并让 AI 按这一版回传。')
+    try {
+      return await receiveReport(report)
+    } catch (error) {
+      if (error.code === 'report_id_conflict') {
+        form.value.copyText = manualHandoffInstructions(handoff, priorReport?.id, 'manual-' + crypto.randomUUID())
+        form.value.copyLabel = '复制更正说明（新报告编号）'
+      }
+      throw error
+    }
   }, {
-    description: replacement ? '新报告须补上提交或构建引用，更换报告 ID，并保留原交接编号。' : '',
-    submitLabel: '保存交付报告',
+    description: priorReport ? '把补交说明发给 AI，拿到带提交号或构建摘要的报告后贴回来。' : '',
+    copyText: manualHandoffInstructions(handoff, priorReport?.id),
+    copyLabel: priorReport ? '复制补交说明' : '让 AI 按格式重发',
+    copyOnError: !priorReport,
+    alternativeLabel: '我有成品文件',
+    alternative: () => registerResultFile(handoff),
+    afterSubmit: focusReceivedDelivery,
+    submitLabel: '保存并查看结果',
   })
 }
 async function createGrant(handoff) {
@@ -1052,26 +1283,46 @@ async function createGrant(handoff) {
       `先从 QJH DevHub 读取交接 get_handoff(projectId=${handoff.projectId}, handoffId=${handoff.id})，以读取结果和当前任务修订 ${handoff.revision} 为准。`,
       `工作顺序\n${handoffWorkOrder}\n做法使用 report_direction 回报，交付使用 submit_delivery 回传，均使用本次读取的交接标识。`,
     ].join('\n\n')
-    openForm('交给 Codex 继续', [
+    openForm('连接支持 MCP 的 AI', [
       words('token', '短期授权码', { value: record.token, rows: 2 }),
-      words('instruction', '配置授权后发给 Codex 的任务指令', { value: instruction, rows: 3 }),
-    ], async () => {}, { description: '按本机说明将授权码配置到 Codex 的 MCP 连接，再发送任务指令。请妥善保管授权码，关闭后将无法重新查看。', submitLabel: '完成' })
+      words('instruction', '连接后发给 AI 的任务指令', { value: instruction, rows: 3 }),
+    ], async () => {}, {
+      description: `本机 stdio 用 node 启动安装目录的 src/mcp.mjs。把授权码填入客户端进程的 DEVHUB_MCP_TOKEN，DEVHUB_PORT 填 ${location.port || '4180'}。聊天里只发任务指令。`,
+      submitLabel: '完成',
+    })
   })
 }
 const manualEvidenceCriteria = computed(() => (task.value?.criteria ?? []).filter(criterion => {
   const rule = task.value.criterionRules?.find(item => item.criterion === criterion)
   return !rule || rule.source === 'owner_observation'
 }))
+function isExampleFixture(candidate) {
+  return Boolean(exampleTask.value && taskDeliveries.value.find(item => item.id === candidate.deliveryId)?.artifact?.content)
+}
 function addEvidence(candidate, criterion) {
   const eligible = manualEvidenceCriteria.value
   if (!eligible.length || (criterion && !eligible.includes(criterion))) return
   const environment = task.value.criterionRules?.find(item => item.criterion === criterion)?.environment
-  openForm('记录人工证据', [
+  const failed = candidateChecks(candidate).some(check => check.criterion === criterion && check.status === 'failed')
+  const delivery = taskDeliveries.value.find(item => item.id === candidate.deliveryId)
+  const needsLocalFile = delivery?.artifact?.kind === 'build_digest' && !matchedFileIds.has(delivery.id) &&
+    (delivery.reportId.startsWith('file-') || !task.value.criterionRules?.some(rule => rule.criterion === criterion && rule.environment !== 'desktop-review'))
+  openForm('记录亲手核对结果', [
     select('criterion', '验收条件', eligible, { value: criterion || (eligible.length === 1 ? eligible[0] : '') }),
-    select('result', '实际结果', ['pass', 'fail']),
-    input('environment', '验证环境', { value: environment || 'desktop-review' }),
-    words('notes', '实际观察及来源'),
-  ], fields => action('evidence.add', { candidateId: candidate.id, ...fields }, '证据已记录'))
+    select('result', '实际结果', [{ value: 'pass', label: '我检查后确认符合要求' }, { value: 'fail', label: '我检查后发现问题' }]),
+    ...(needsLocalFile ? [input('file', '选择刚核对过的文件', { type: 'result-file', hint: '请选择与本次交付对应的文件。还没拿到成品时，请等拿到后再记录。' })] : []),
+    input('environment', '在哪里检查的？', { value: environment || 'desktop-review', advanced: !environment }),
+    words('notes', '你实际看到了什么？', { placeholder: '写下怎么检查、看到什么，也可以填对应记录的位置。' }),
+  ], async ({ file, ...fields }) => {
+    if (needsLocalFile && (await localFileArtifact(file)).sha256 !== delivery.artifact.sha256) {
+      throw new Error('所选文件与这次交付的版本不同，请选择刚核对过的正确版本。')
+    }
+    const result = await action('evidence.add', { candidateId: candidate.id, ...fields }, '证据已记录')
+    if (needsLocalFile) matchedFileIds.add(delivery.id)
+    return result
+  }, {
+    description: failed ? '这项上次未通过。请重新操作，记录这次实际看到的结果。' : '先用这次交付的版本完成检查，再记录看到的结果。',
+  })
 }
 function verifyEvidence(candidate) {
   return quick('candidate.verify', { id: candidate.id }, '已重新核验证据')
@@ -1091,9 +1342,13 @@ function uploadEvidenceAttachment(entry) {
     showNotice('证据附件已保存')
   })
 }
-function decideCandidate(candidate, decision) {
+function decideCandidate(candidate, decision, reason = '') {
   openForm(decision === 'accept' ? '确认验收通过' : '退回修改', [
-    words('reason', decision === 'accept' ? '你核对了什么？' : '哪些地方需要修改？', { value: exampleTask.value && decision === 'accept' ? '我已核对示例的两项检查。' : '', rows: 2 }),
+    words('reason', decision === 'accept' ? '你核对了什么？' : '哪些地方需要修改？', {
+      value: reason,
+      placeholder: exampleTask.value && decision === 'accept' ? '从两项检查里选一项，写下你看到的实际结果。' : undefined,
+      rows: 2,
+    }),
   ], fields => action('candidate.decide', { id: candidate.id, decision, expectedGateDigest: candidate.gate?.digest, ...fields }, decision === 'accept' ? '候选已验收' : '候选已退回'), {
     submitLabel: decision === 'accept' ? '确认通过' : '退回修改',
   })
@@ -1447,6 +1702,7 @@ onUnmounted(() => {
               <div>
                 <h1>{{ task.title }}</h1>
                 <p v-if="task.description">{{ task.description }}</p>
+                <p v-if="task.workScope"><strong>这次只改</strong> {{ task.workScope }}</p>
                 <a v-if="taskFeature" class="text-button gutter-top" :href="`#projects/project/${task.projectId}/${taskFeature.id}`">
                   功能地图 · {{ taskFeature.name }} <Icon name="arrow" :size="15" />
                 </a>
@@ -1466,6 +1722,10 @@ onUnmounted(() => {
               :can-correct="canCorrect && Boolean(currentHandoff) && !exampleTask && taskWorkflow.stage !== 'accepted'"
               :action-label="taskNextAction?.label" :action-text="taskNextAction?.text" :steps="journeySteps" :step-index="journeyStep"
               @advance="advanceTask" @correct="correctTask">
+              <template #secondary-action>
+                <button v-if="taskNextAction?.label === '带回 AI 的结果'" class="text-button" type="button" :disabled="busy" @click="focusPanel('task-connection')">打开任务说明</button>
+                <button v-else-if="taskNextAction?.label === '把说明复制给 AI'" class="text-button" type="button" :disabled="busy" @click="submitDelivery(currentHandoff)">带回 AI 的结果</button>
+              </template>
               <template v-if="checksBeforeCandidate.length" #checks>
                 <TaskChecks :checks="checksBeforeCandidate" :source-labels="evidenceSourceLabels" :action-label="checkActionLabel" :busy="busy" @act="followCheckAction" />
               </template>
@@ -1482,9 +1742,9 @@ onUnmounted(() => {
               <details v-if="!exampleTask && !['inbox', 'accepted', 'needs_changes'].includes(task.status)" id="task-connection" tabindex="-1" class="progressive-panel space-top">
                 <summary><Icon name="run" :size="17" /><strong>交给 AI 与导入结果</strong></summary>
                 <div class="progressive-body">
-                  <AiConnectionHelp :manual-available="!currentHandoff && !taskBlocked" :instructions="handoffInstructions"
+                  <AiConnectionHelp ref="aiConnection" :manual-available="!currentHandoff && !taskBlocked" :instructions="handoffInstructions"
                     :managed-configured="data.codexEnabled" :managed-available="canStartManaged" :busy="busy"
-                    @manual="createHandoff" @start="startManagedCodex" @submit="submitDelivery(currentHandoff)" />
+                    @manual="createHandoff" @start="startManagedCodex" @submit="submitDelivery(currentHandoff)" @copied="markInstructionsCopied" />
                 </div>
               </details>
               <details v-if="taskDeliveries.length" class="progressive-panel space-top" :open="journeyStep === 2">
@@ -1492,14 +1752,23 @@ onUnmounted(() => {
                 <section id="task-delivery" class="panel" tabindex="-1">
                   <component v-for="delivery in taskDeliveries.slice().reverse()" :is="delivery.id === taskReviewDeliveryId ? 'article' : 'details'"
                     :id="`delivery-${delivery.id}`" :key="delivery.id" tabindex="-1" class="detail-record">
-                    <summary v-if="delivery.id !== taskReviewDeliveryId">历史交付 · 修订 {{ delivery.revision }} · {{ formatTime(delivery.createdAt) }}</summary>
+                    <summary v-if="delivery.id !== taskReviewDeliveryId">{{ alternateDeliveryLabel(delivery) }} · {{ deliveryLabel(delivery) }} · {{ formatTime(delivery.createdAt) }}</summary>
                     <div class="record-title"><h3>{{ delivery.summary || '交付报告' }}</h3></div>
-                    <details v-if="delivery.artifact"><summary>查看交付产物</summary><pre>{{ JSON.stringify(delivery.artifact, null, 2) }}</pre></details>
+                    <div v-if="delivery.artifact?.kind === 'git_commit'" class="gutter-top">
+                      <p>{{ verifiedManagedDelivery(delivery) ? '受管测试已核对提交' : '提交号已登记，需在仓库核对' }} · <code>{{ delivery.artifact.commit.slice(0, 12) }}</code></p>
+                    </div>
+                    <div v-else-if="delivery.artifact?.kind === 'build_digest'" class="gutter-top">
+                      <p>要检查的文件 · {{ delivery.artifact.label }} <code>{{ delivery.artifact.sha256.slice(0, 8) }}</code></p>
+                      <p>从本机或交付对话取出这份文件，打开后按完成标准核对。</p>
+                      <button class="text-button" type="button" :disabled="busy" @click="checkResultFile(delivery)">核对手中的文件</button>
+                    </div>
+                    <details v-if="delivery.artifact"><summary>查看版本信息</summary><pre>{{ JSON.stringify(delivery.artifact, null, 2) }}</pre></details>
                     <p v-if="managedVerificationPending(delivery)" class="muted gutter-top">托管交付已收到。复核提交与测试后，QJH DevHub 才会登记候选。</p>
-                    <button v-else-if="delivery.artifact && !['accepted', 'needs_changes'].includes(task.status) && !taskCandidates.some(item => item.deliveryId === delivery.id)" class="button primary button-small gutter-top" type="button" :disabled="busy || delivery.revision !== task.revision || taskBlocked" @click="quick('candidate.create', { deliveryId: delivery.id }, '这份结果已加入验收')">开始验收</button>
+                    <button v-else-if="delivery.artifact && !['accepted', 'needs_changes'].includes(task.status) && !taskCandidates.some(item => item.deliveryId === delivery.id) && delivery.handoffId === currentHandoff?.id" class="button primary button-small gutter-top" type="button" :disabled="busy || delivery.revision !== task.revision || taskBlocked" @click="reviewSelectedDelivery(delivery)">{{ task.currentCandidateId ? '改验这份回报' : '开始验收' }}</button>
+                    <p v-else-if="delivery.handoffId !== currentHandoff?.id && !taskCandidates.some(item => item.deliveryId === delivery.id)" class="muted gutter-top">这份报告来自已更新的交接。请使用当前说明回传。</p>
                     <div v-else-if="!delivery.artifact && delivery.id === taskReviewDeliveryId && currentHandoff && !taskBlocked" class="gutter-top">
                       <p>这份报告没有可核对的交付产物。</p>
-                      <button class="button primary button-small gutter-top" type="button" :disabled="busy" @click="submitDelivery(currentHandoff, { replacement: true })">补交产物报告</button>
+                      <button class="button primary button-small gutter-top" type="button" :disabled="busy" @click="submitDelivery(currentHandoff, delivery)">补交产物报告</button>
                     </div>
                     <section v-for="candidate in taskCandidates.filter(item => item.deliveryId === delivery.id)" :id="`candidate-${candidate.id}`" :key="candidate.id" tabindex="-1" class="candidate-card">
                       <div class="record-title">
@@ -1507,7 +1776,7 @@ onUnmounted(() => {
                         <span class="badge" :class="'badge-' + (statusColors[candidateStatus(candidate)] || 'neutral')">{{ candidateStatus(candidate) === 'ready' ? '可验收' : statusNames[candidateStatus(candidate)] || candidate.status }}</span>
                       </div>
                       <TaskChecks v-if="candidateChecks(candidate).length" :checks="candidateChecks(candidate)" :source-labels="evidenceSourceLabels"
-                        :action-label="check => checkActionLabel(check, candidate)" :busy="busy" @act="check => followCheckAction(check, candidate)" />
+                        :action-label="check => checkActionLabel(check, candidate)" :show-result="isExampleFixture(candidate)" :busy="busy" @act="check => followCheckAction(check, candidate)" />
                       <template v-else>
                         <div v-if="candidate.gate?.missing?.length" class="subline"><span class="muted">缺少通过证据</span><span>{{ candidate.gate.missing.join('、') }}</span></div>
                         <div v-if="candidate.gate?.blocked?.length" class="subline"><span class="muted">阻断项</span><span>{{ candidate.gate.blocked.join('、') }}</span></div>
@@ -1525,15 +1794,17 @@ onUnmounted(() => {
                         <button type="button" class="button primary button-small" :disabled="busy || candidate.gate?.status !== 'ready' || taskBlocked" @click="decideCandidate(candidate, 'accept')">通过验收</button>
                         <button type="button" class="button secondary button-small" :disabled="busy" @click="decideCandidate(candidate, 'return')">退回修改</button>
                       </div>
+                      <button v-else-if="!isCurrentCandidate(candidate) && candidate.status === 'pending' && delivery.handoffId === currentHandoff?.id && !['accepted', 'needs_changes'].includes(task.status)"
+                        type="button" class="button secondary button-small gutter-top" :disabled="busy || taskBlocked" @click="reviewSelectedDelivery(delivery)">改验这份回报</button>
                       <details v-if="!exampleTask || (task.fixture && delivery.artifact?.content)" class="gutter-top">
                         <summary>验收详情与工具</summary>
                         <p class="muted">{{ candidate.label || '交付版本' }} · <code>{{ candidate.digest?.slice(0, 8) || candidate.id.slice(0, 8) }}</code></p>
                         <div class="button-row gutter-top">
                           <template v-if="isCurrentCandidate(candidate)">
                             <button v-if="task.fixture && delivery.artifact?.content" class="button secondary button-small" type="button" :disabled="busy" @click="quick('candidate.check', { id: candidate.id }, '合成检查结果已记录')">运行合成检查</button>
-                            <button v-if="manualEvidenceCriteria.length && !candidateChecks(candidate).some(check => checkActionLabel(check, candidate) === '补充人工证据')" class="button secondary button-small" type="button" :disabled="busy" @click="addEvidence(candidate)">补充人工证据</button>
+                            <button v-if="!isExampleFixture(candidate) && manualEvidenceCriteria.length && !candidateChecks(candidate).some(check => checkActionLabel(check, candidate) === '补充人工证据')" class="button secondary button-small" type="button" :disabled="busy" @click="addEvidence(candidate)">补充人工证据</button>
                             <button v-if="data.attachments.some(file => file.candidateId === candidate.id) && !candidateChecks(candidate).some(check => checkActionLabel(check, candidate) === '重新核验证据')" class="button secondary button-small" type="button" :disabled="busy" @click="verifyEvidence(candidate)">重新核验证据</button>
-                            <button v-if="candidate.status === 'accepted'" class="button secondary button-small" type="button" :disabled="busy" @click="decideCandidate(candidate, 'return')">退回修改</button>
+                            <button v-if="candidate.status === 'accepted' && !exampleTask" class="button secondary button-small" type="button" :disabled="busy" @click="currentHandoff ? correctTask() : confirmTask()">开始新一轮</button>
                           </template>
                           <button v-if="!exampleTask" class="button secondary button-small" type="button" :disabled="busy" @click="recordRelease(candidate)">记录发布观察</button>
                         </div>
@@ -1555,9 +1826,9 @@ onUnmounted(() => {
                     <button v-if="!taskInactive && task.status === 'inbox'" class="button secondary button-small" type="button" :disabled="busy" @click="renameDraft">修改任务标题</button>
                     <button v-if="!taskInactive && !taskProject?.onboardingExample" class="button secondary button-small" type="button" :disabled="busy" @click="manageActivity(task, 'task', 'archived')">归档任务</button>
                     <button v-if="task.status !== 'inbox'" class="button secondary button-small" type="button" :disabled="busy" @click="confirmTask">编辑任务</button>
-                    <button v-if="taskFeatureOptions.length" type="button" class="button secondary button-small" :disabled="busy" @click="chooseTaskFeature">{{ taskFeature ? '更改关联功能' : '关联功能' }}</button>
+                    <button v-if="taskFeatureOptions.length || taskProject?.structureMode === 'modular'" type="button" class="button secondary button-small" :disabled="busy" @click="chooseTaskFeature">{{ taskProject?.structureMode === 'modular' ? '修改功能与范围' : taskFeature ? '更改关联功能' : '关联功能' }}</button>
                     <button v-if="task.criteria?.length && !task.scopeHold && task.status !== 'inbox'" class="button secondary button-small" type="button" :disabled="busy" @click="changeCriterionRule">设置证据条件</button>
-                    <button v-if="canCorrect && currentHandoff && taskWorkflow?.stage === 'accepted'" class="button secondary button-small" type="button" :disabled="busy" @click="correctTask">调整方向</button>
+                    <button v-if="canCorrect && currentHandoff && taskWorkflow?.stage === 'accepted'" class="button secondary button-small" type="button" :disabled="busy" @click="correctTask()">调整方向</button>
                   </div>
                   <div v-for="rule in task.criterionRules" :key="rule.criterion" class="subline"><strong>{{ rule.criterion }}</strong><span>来源 {{ evidenceSourceLabels[rule.source] || '待补' }} · 环境 {{ rule.environment || '待补' }}{{ rule.requiresAttachment ? ' · 必须附证据' : '' }}</span></div>
                   <details v-if="task.history?.length" class="gutter-top"><summary>查看历史修订</summary><div v-for="item in task.history" :key="item.revision" class="subline"><strong>修订 {{ item.revision }}</strong><span>{{ item.title }}<small>{{ item.description }}</small><small>{{ item.criteria.join('、') }}</small></span><time>{{ formatTime(item.at) }}</time></div></details>
@@ -1572,6 +1843,7 @@ onUnmounted(() => {
                   <article v-for="handoff in taskHandoffs.slice().reverse()" :key="handoff.id" class="detail-record">
                     <div class="record-title"><h3>交接包 · 修订 {{ handoff.revision }}<span v-if="oldHandoff(handoff)" class="muted"> · 历史</span></h3><time>{{ formatTime(handoff.createdAt) }}</time></div>
                     <p v-if="handoff.featureContext" class="muted">功能 {{ handoff.featureContext.path.map(part => part.name).join(' / ') }} · {{ handoff.featureContext.codeRefs.length }}/{{ handoff.featureContext.totalCodeRefs }} 处代码引用</p>
+                    <p v-if="handoff.workBoundary">这次只改 {{ handoff.workBoundary.workScope }}</p>
                     <details v-if="handoff.selectedContext?.length"><summary>查看随包资料（{{ handoff.selectedContext.length }}）</summary><div v-for="entry in handoff.selectedContext" :key="entry.id" class="subline"><strong>{{ entry.title }}</strong><span>{{ entry.notes }}<small>{{ entry.source }}</small></span></div></details>
                     <div class="button-row gutter-top">
                       <button class="button secondary button-small" type="button" @click="download('task-package.json', handoff)"><Icon name="download" :size="15" />保存 JSON</button>
@@ -1623,6 +1895,7 @@ onUnmounted(() => {
               <details v-if="!projectArchived && !project.onboardingExample" class="project-management">
                 <summary>项目管理</summary><div class="button-row">
                   <button class="text-button" type="button" :disabled="busy" @click="renameProject">重命名项目</button>
+                  <button v-if="project.structureMode !== 'modular'" class="text-button" type="button" :disabled="busy" @click="enableModular">改为按功能推进</button>
                   <button class="text-button" type="button" :disabled="busy" @click="manageActivity(project, 'project', 'archived')">归档项目</button>
                 </div>
                 <details v-if="project.nameHistory?.length || project.activityHistory?.length"><summary>管理历史</summary>
@@ -1645,24 +1918,28 @@ onUnmounted(() => {
               </a>
             </nav>
             <div v-if="projectSection === 'tasks'" class="project-task-view">
-              <section v-if="!projectTasks.length" class="panel project-next">
+              <section v-if="project.structureMode === 'modular' && !projectTasks.length" class="panel project-next">
+                <div><h2>先选一项功能</h2><p>按功能创建任务，每次交付一项可以检查的结果。</p></div>
+                <a class="button primary" :href="'#projects/project/' + project.id + '/~map'">去功能地图</a>
+              </section>
+              <section v-else-if="!projectTasks.length" class="panel project-next">
                 <div><h2>还没有任务</h2></div>
                 <button v-if="!projectArchived" type="button" class="button primary" :disabled="busy" @click="createTask()"><Icon name="plus" :size="17" />添加第一项任务</button>
               </section>
               <section v-else class="panel project-task-list" aria-labelledby="project-tasks-title">
                 <header class="panel-header"><h2 id="project-tasks-title">项目任务</h2><button v-if="!projectArchived" type="button" class="button secondary button-small" :disabled="busy" @click="createTask()"><Icon name="plus" :size="15" />添加任务</button></header>
-                <div v-if="projectTasks.length > 1" class="detail-record"><input v-model="taskQuery" class="memory-search" type="search" maxlength="140" aria-label="搜索项目任务" placeholder="搜索任务、关联功能或验收条件" /></div>
+                <div v-if="projectTasks.length" class="detail-record"><input v-model="taskQuery" class="memory-search" type="search" maxlength="140" aria-label="搜索项目任务" placeholder="搜索任务、功能、交付或验收记录" /></div>
                 <p v-if="matchingTaskIds?.size === 0" class="empty" role="status">没有匹配的任务</p>
                 <template v-for="group in projectTaskGroups" :key="group.label">
                   <h3 class="project-task-group">{{ group.label }}<span>{{ group.count }}</span></h3>
                   <template v-for="entry in group.entries" :key="entry.task.id">
                     <div v-if="!projectArchived && featuredTaskId === entry.task.id" class="queue-row project-focus-row">
-                      <span class="row-label"><b>{{ entry.task.title }}</b></span>
+                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id) }}</small></span>
                       <span v-if="entry.progress.label !== group.label && ['red', 'amber'].includes(entry.progress.tone)" class="badge" :class="'badge-' + entry.progress.tone">{{ entry.progress.label }}</span>
-                      <a class="button primary" :href="'#projects/task/' + entry.task.id">{{ project.onboardingExample ? '打开示例任务' : entry.progress.action }}<Icon name="arrow" :size="15" /></a>
+                      <a class="button primary" :href="'#projects/task/' + entry.task.id + (entry.progress.action === '打开任务说明' ? '/handoff' : '')">{{ project.onboardingExample ? '打开示例任务' : entry.progress.action }}<Icon name="arrow" :size="15" /></a>
                     </div>
                     <a v-else class="queue-row" :href="'#projects/task/' + entry.task.id">
-                      <span class="row-label"><b>{{ entry.task.title }}</b></span>
+                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id) }}</small></span>
                       <span v-if="entry.progress.label !== group.label" class="badge" :class="'badge-' + entry.progress.tone">{{ entry.progress.label }}</span><Icon name="chevron" :size="16" class="row-arrow" />
                     </a>
                   </template>
@@ -1681,7 +1958,7 @@ onUnmounted(() => {
                 :busy="busy || projectArchived" :open-form="openForm" :perform-action="action" @new-task="createTask()" />
             </div>
             <div v-else-if="projectSection === 'map'">
-              <CodeMap :key="project.id" :project-id="project.id" :initial-feature-id="selectedFeature" :features="data.features" :code-links="data.codeLinks"
+              <CodeMap :key="project.id" :project-id="project.id" :modular="project.structureMode === 'modular'" :initial-feature-id="selectedFeature" :features="data.features" :code-links="data.codeLinks"
                 :tasks="data.tasks" :task-workflow="workflowByTask" :busy="busy || projectArchived" :open-form="openForm" :perform-action="action" :quick-action="quick" :notify="showNotice" @create-task="createTask" />
             </div>
             <div v-else class="project-records">
@@ -1746,6 +2023,6 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <ActionForm v-if="form && auth === 'ready'" :form="form" :busy="busy" :error="formError" @submit="submitForm" @close="closeForm" />
+  <ActionForm v-if="form && auth === 'ready'" :key="form.title" :form="form" :busy="busy" :error="formError" @submit="submitForm" @close="closeForm" />
   <div v-if="notice" class="toast" role="status"><span><Icon name="check" :size="15" /></span>{{ notice }}</div>
 </template>

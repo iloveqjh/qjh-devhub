@@ -30,6 +30,9 @@ function nextActionLabel(view) {
   return actionLabels[view.nextTarget] || '查看下一步'
 }
 function taskStageLabel(view, managedRun) {
+  if (view.boundaryIssue && view.stage !== 'scope_hold') return {
+    leaf: '待拆分到具体功能', scope: '待确认修改范围', integration: '待设置联调前置', changed: '待更新功能边界',
+  }[view.boundaryIssue]
   const runtime = codexStatus[managedRun?.status]
   return view.stage === 'waiting' && runtime ? `Codex ${runtime[0]}` : view.label
 }
@@ -46,6 +49,7 @@ function taskStageLabel(view, managedRun) {
         </div>
         <div class="button-row">
           <button v-if="view.nextTarget || actionLabel" type="button" class="button primary" :disabled="busy" @click="$emit('advance')">{{ actionLabel || nextActionLabel(view) }}</button>
+          <slot name="secondary-action" />
           <button v-if="canCorrect" type="button" class="text-button" :disabled="busy" @click="$emit('correct')">调整方向</button>
         </div>
       </div>

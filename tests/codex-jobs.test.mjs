@@ -11,6 +11,40 @@ import { applyAction } from '../src/core.mjs';
 import { createApp } from '../src/server.mjs';
 import { createStore, digest, emptyState, exportBackup, restoreBackup } from '../src/store.mjs';
 
+test('reconciling a legacy managed handoff retains evidence without replacing current manual review', () => {
+  const state = emptyState();
+  const owner = { name: 'owner' };
+  const worker = { name: 'codex_worker' };
+  const options = { codexEnabled: true };
+  const act = (name, data, actor = owner, extra = {}) => applyAction(state, name, data, actor, { ...options, ...extra });
+  const project = act('project.create', { name: '两份旧交接的合成工作区' });
+  const task = act('task.create', { projectId: project.id, title: '复核交付', criteria: ['结果明确'], baselineRef: 'a'.repeat(40) });
+  act('task.confirm', { id: task.id, expectedRevision: 1 });
+  const old = act('handoff.create', { taskId: task.id });
+  const current = act('handoff.create', { taskId: task.id });
+  const run = act('codex.start', { taskId: task.id, expectedRevision: 1 });
+  // Equivalent to a prior-version run interrupted before a newer handoff was created.
+  Object.assign(run, { handoffId: old.id, status: 'interrupted' });
+  const report = (handoff, reportId, commit) => ({
+    projectId: project.id, taskId: task.id, handoffId: handoff.id, revision: handoff.revision, inputDigest: handoff.inputDigest,
+    reportId, summary: '合成交付', artifact: { kind: 'git_commit', commit },
+  });
+  const manual = act('delivery.receive', report(current, 'manual-review', 'b'.repeat(40)));
+  assert.ok(manual.candidateId);
+  act('codex.resume', { id: run.id }, owner, { stoppedVerified: true, verifiedAttempt: run.attempt, verifiedStatus: 'interrupted' });
+  const claim = act('codex.claim', { id: run.id }, worker);
+  const commit = 'c'.repeat(40);
+  const delivery = act('delivery.submit', report(old, run.reportId, commit),
+    { name: 'agent', id: claim.grant.id, handoffId: old.id, reportId: run.reportId });
+  const finished = act('codex.finish', { id: run.id, attempt: run.attempt, verification: {
+    deliveryId: delivery.id, commit, changedFiles: ['sample.test.mjs'], tests: { passed: 1, total: 1, exitCode: 0 }, exit: null,
+  } }, worker);
+  assert.equal(finished.status, 'succeeded');
+  assert.notEqual(finished.candidateId, manual.candidateId);
+  assert.equal(task.currentCandidateId, manual.candidateId);
+  assert.ok(state.candidates.every(candidate => candidate.status === 'pending'));
+});
+
 test('managed delivery recovers after a lost acknowledgement and queues only an approved dependent task', async () => {
   const store = await createStore({ directory: 'memory://' });
   let executions = 0;
@@ -69,6 +103,7 @@ test('managed delivery recovers after a lost acknowledgement and queues only an 
     await action('project.plan.approve', { projectId: project.id, expectedRevision: 1 });
     await action('codex.start', { taskId: second.id, expectedRevision: 1 }, 409);
     const run = await action('codex.start', { taskId: first.id, expectedRevision: 1, nextTaskId: second.id });
+    await action('handoff.create', { taskId: first.id }, 409);
     assert.equal((await action('codex.start', { taskId: first.id, expectedRevision: 1 })).id, run.id);
     await action('codex.claim', { id: run.id }, 404);
     await created.codex.tick();

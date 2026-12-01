@@ -10,19 +10,35 @@ const fieldGroups = [
   { fields: props.form.fields.filter(field => field.advanced), label: props.form.advancedLabel || '更多选项' },
 ].filter(group => group.fields.length)
 const dialog = ref(null)
+const instructionsField = ref(null)
+const copyFeedback = ref('')
+const showInstructions = ref(false)
 const fileError = ref('')
 const readingFile = ref(false)
 let fileRequest = 0
+const clipboardAvailable = typeof navigator.clipboard?.readText === 'function'
 
 onMounted(async () => {
   await nextTick()
   const firstField = tabStops().find(control => control.matches('input, textarea, select'))
-  const initialFocus = firstField || dialog.value.querySelector('.modal-footer button') || dialog.value
+  const initialFocus = dialog.value.querySelector('.copy-instructions button') || firstField || dialog.value.querySelector('.modal-footer button') || dialog.value
   initialFocus.focus()
 })
 
 function controlAttributes(field) {
   return { id: 'action-field-' + field.key, 'aria-describedby': field.hint ? 'hint-' + field.key : undefined }
+}
+async function copyInstructions() {
+  try {
+    await navigator.clipboard.writeText(props.form.copyText)
+    copyFeedback.value = '说明已复制。请发给 AI，再带回报告。'
+  } catch {
+    showInstructions.value = true
+    copyFeedback.value = '请复制已选中的说明。'
+    await nextTick()
+    instructionsField.value?.focus()
+    instructionsField.value?.select()
+  }
 }
 
 async function readFile(event, field) {
@@ -43,6 +59,25 @@ async function readFile(event, field) {
     if (request === fileRequest) fileError.value = '文件读取失败，请重新选择或粘贴内容。'
   } finally {
     if (request === fileRequest) readingFile.value = false
+  }
+}
+async function pasteReport(field) {
+  const request = ++fileRequest
+  fileError.value = ''
+  readingFile.value = true
+  try {
+    const content = await navigator.clipboard.readText()
+    if (request !== fileRequest) return
+    if (!content.trim()) throw new Error()
+    values.value[field.key] = content
+  } catch {
+    if (request === fileRequest) fileError.value = '没能从剪贴板读取报告。可以手动粘贴或选择报告文件。'
+  } finally {
+    if (request === fileRequest) {
+      readingFile.value = false
+      await nextTick()
+      dialog.value?.querySelector('#action-field-' + field.key)?.focus()
+    }
   }
 }
 function tabStops() {
@@ -82,6 +117,17 @@ function onKeydown(event) {
       </header>
       <form @submit.prevent="!readingFile && !fileError && emit('submit', { ...values })">
         <div v-if="fieldGroups.length || error || fileError" class="modal-fields">
+          <div v-if="form.alternative" class="field">
+            <button type="button" class="text-button" :disabled="busy || readingFile" @click="form.alternative()">{{ form.alternativeLabel }}</button>
+          </div>
+          <div v-if="form.copyText && (!form.copyOnError || error)" class="field copy-instructions">
+            <button type="button" class="button secondary button-small" :disabled="busy" @click="copyInstructions">{{ form.copyLabel }}</button>
+            <details :open="showInstructions" @toggle="showInstructions = $event.target.open">
+              <summary>查看要发给 AI 的说明</summary>
+              <textarea ref="instructionsField" :value="form.copyText" aria-label="给 AI 的说明" readonly rows="5" />
+            </details>
+            <span v-if="copyFeedback" role="status">{{ copyFeedback }}</span>
+          </div>
           <component v-for="group in fieldGroups" :key="group.label || 'main'" :is="group.label ? 'details' : 'div'" class="field-group" :class="{ 'form-advanced': group.label }">
           <summary v-if="group.label">{{ group.label }}</summary>
           <div v-for="field in group.fields" :key="field.key" class="field">
@@ -91,10 +137,11 @@ function onKeydown(event) {
               <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
             </select>
             <div v-else-if="field.type === 'file'" class="file-field">
-              <input type="file" :aria-label="'选择文件 · ' + field.label" accept="application/json,.json" @change="readFile($event, field)" />
+              <button v-if="field.clipboard && clipboardAvailable" type="button" class="button secondary button-small" :disabled="busy || readingFile" @click="pasteReport(field)">从剪贴板粘贴</button>
+              <input type="file" :aria-label="'选择文件 · ' + field.label" accept="application/json,.json" :disabled="busy || readingFile" @change="readFile($event, field)" />
               <textarea v-bind="controlAttributes(field)" v-model="values[field.key]" :readonly="readingFile" @input="fileError = ''" :placeholder="field.placeholder || '或粘贴 JSON 内容'" :required="field.required" rows="6" spellcheck="false" />
             </div>
-            <input v-else-if="field.type === 'attachment'" v-bind="controlAttributes(field)" type="file" accept=".png,.txt,image/png,text/plain" :required="field.required"
+            <input v-else-if="field.type === 'attachment' || field.type === 'result-file'" v-bind="controlAttributes(field)" type="file" :accept="field.type === 'attachment' ? '.png,.txt,image/png,text/plain' : undefined" :required="field.required"
               @change="values[field.key] = $event.target.files?.[0] || ''" />
             <textarea v-else-if="field.type === 'textarea'" v-bind="controlAttributes(field)" v-model="values[field.key]" :placeholder="field.placeholder" :required="field.required" :rows="field.rows || 3" />
             <input v-else v-bind="controlAttributes(field)" v-model="values[field.key]" :type="field.type || 'text'" :min="field.min" :step="field.step" :required="field.required" :placeholder="field.placeholder" autocomplete="off" />

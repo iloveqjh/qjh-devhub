@@ -212,7 +212,7 @@ function saveCheckResult(run, value, record, fail) {
 }
 
 export function manageCodexRun(state, action, data, actor, helpers, options) {
-  const { fail, findRow, record, assertCurrent, assertDependencies, assertHandoffDependencies, createHandoff, createGrant, createCandidate,
+  const { fail, findRow, record, assertCurrent, assertDependencies, assertHandoffDependencies, assertWorkBoundary, createHandoff, createGrant, createCandidate, latestTaskHandoff,
     evaluate, refreshCandidateGate } = helpers;
   const worker = actor.name === 'codex_worker';
   const internal = ['codex.claim', 'codex.step', 'codex.finish', 'codex.fail', 'codex.reject'].includes(action);
@@ -228,6 +228,7 @@ export function manageCodexRun(state, action, data, actor, helpers, options) {
     assertDependencies(state, task);
     if (handoff.taskId !== task.id || handoff.projectId !== task.projectId || handoff.revision !== run.revision) fail(409, '交接与运行任务不匹配。');
     assertHandoffDependencies(state, task, handoff);
+    assertWorkBoundary(state, task, handoff);
     if (run.continuation) assertCodexContinuation(state, run, evaluate, verifiedAttachmentIds);
     return { task, handoff };
   };
@@ -268,8 +269,10 @@ export function manageCodexRun(state, action, data, actor, helpers, options) {
       ? state.handoffs.findLast((item) => item.taskId === task.id && item.revision === task.revision && currentHandoffEpoch(task, item)) ?? createHandoff(state, task)
       : findRow(state.handoffs, data.handoffId);
     if (handoff.taskId !== task.id || handoff.revision !== task.revision) fail(409, '请使用当前任务的交接。');
+    if (latestTaskHandoff(state, task)?.id !== handoff.id) fail(409, '请使用当前任务的交接。');
     assertActiveHandoff(state, task, handoff);
     assertHandoffDependencies(state, task, handoff);
+    assertWorkBoundary(state, task, handoff);
     const run = record({ projectId: task.projectId, taskId: task.id, revision: task.revision, handoffId: handoff.id,
       ...(task.handoffEpoch ? { handoffEpoch: task.handoffEpoch } : {}),
       status: 'queued', phase: null, attempt: 0, uncertain: false, updatedAt: stamp(), ...(followThrough ? { followThrough } : {}),
@@ -370,7 +373,8 @@ export function manageCodexRun(state, action, data, actor, helpers, options) {
     }
     const check = run.checkResults?.find((item) => item.attempt === run.attempt);
     if (run.checkResults?.length && !matchesCompletedCheck(check, result)) fail(409, '受管复跑证明和当前交付的测量不匹配。');
-    const candidate = createCandidate(state, delivery, task);
+    const activate = !task.currentCandidateId && latestTaskHandoff(state, task)?.id === delivery.handoffId;
+    const candidate = createCandidate(state, delivery, task, { activate });
     const verification = record({ source: checkSource, runId: run.id, deliveryId: delivery.id,
       commit: result.commit, changedFiles: result.changedFiles, tests: result.tests, exit: result.exit ?? null, reconciled: result.reconciled === true });
     run.verification = verification;

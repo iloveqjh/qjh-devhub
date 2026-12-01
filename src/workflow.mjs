@@ -2,6 +2,7 @@ import { buildPlanning } from './planning.mjs';
 import { evaluateEvidence, managedCheckSource } from './project-checks.mjs';
 import { canReplaceCodexRun } from './codex-jobs.mjs';
 import { currentHandoffEpoch } from './project-management.mjs';
+import { indexWorkBoundaries, workBoundary, workBoundaryIssue } from './work-boundaries.mjs';
 
 const focusOrder = [
   'scope_hold', 'blocked', 'needs_changes', 'ready_for_review', 'missing_evidence', 'reported',
@@ -57,6 +58,7 @@ export function buildWorkflow(state, releaseSummary) {
   const candidates = new Map(state.candidates.map((row) => [row.id, row]));
   const features = new Map((state.features ?? []).map((row) => [row.id, row]));
   const releases = groupBy(releaseSummary, 'projectId');
+  const boundaries = indexWorkBoundaries(state);
 
   const tasks = state.tasks.map((task) => {
     const taskHandoffs = handoffs.get(task.id) ?? [];
@@ -66,11 +68,13 @@ export function buildWorkflow(state, releaseSummary) {
     const isCurrent = (row) => row.revision === task.revision;
     const openHandoffs = taskHandoffs.filter(row => isCurrent(row) && currentHandoffEpoch(task, row));
     const handoff = openHandoffs.at(-1);
-    const delivery = taskDeliveries.findLast(isCurrent);
+    const delivery = taskDeliveries.findLast((row) => row.handoffId === handoff?.id);
     const latestDirection = taskDirections.findLast(row => row.handoffId === handoff?.id) ?? null;
     const latestCorrection = taskCorrections.findLast(isCurrent) ?? null;
     const taskCandidate = candidates.get(task.currentCandidateId);
-    const candidate = taskCandidate?.taskId === task.id && isCurrent(taskCandidate) && !task.scopeHold ? taskCandidate : null;
+    const replacedCandidate = taskCandidate?.status === 'pending' && handoff &&
+      !taskDeliveries.some(row => row.id === taskCandidate.deliveryId && row.handoffId === handoff.id);
+    const candidate = taskCandidate?.taskId === task.id && isCurrent(taskCandidate) && !task.scopeHold && !replacedCandidate ? taskCandidate : null;
     const gate = candidate?.gate ?? null;
     const showChecks = candidate || task.criterionRules?.some(({ source }) => source === managedCheckSource);
     const checks = !task.scopeHold && task.status !== 'inbox' && showChecks
@@ -80,6 +84,9 @@ export function buildWorkflow(state, releaseSummary) {
     const [stage, label, nextLabel, nextTarget] = currentStage(task, {
       candidate, gate, delivery, handoff, latestDirection, read, managedCheck,
     });
+    const acceptedHandoff = candidate?.status === 'accepted' && taskHandoffs.find(row =>
+      taskDeliveries.some(delivery => delivery.id === candidate.deliveryId && delivery.handoffId === row.id));
+    const boundaryIssue = workBoundaryIssue(workBoundary(state, task, boundaries), acceptedHandoff || handoff);
     const feature = features.get(task.featureId);
     const event = (kind, label, source, row, revision = row.revision) => ({
       kind, label, source, at: row.createdAt, refId: row.id, taskId: task.id, revision,
@@ -107,6 +114,7 @@ export function buildWorkflow(state, releaseSummary) {
     return {
       taskId: task.id, projectId: task.projectId, revision: task.revision, stage, label, nextLabel, nextTarget,
       activity: task.activity ?? 'active',
+      ...(boundaryIssue && { boundaryIssue }),
       featureIds: feature?.projectId === task.projectId ? [feature.id] : [],
       handoffId: handoff?.id ?? null, handoffRead: read, deliveryId: delivery?.id ?? null, candidateId: candidate?.id ?? null,
       gate, checks, latestDirection: task.scopeHold ? null : latestDirection, latestCorrection,
@@ -114,7 +122,7 @@ export function buildWorkflow(state, releaseSummary) {
     };
   });
 
-  const planning = buildPlanning(state, tasks);
+  const planning = buildPlanning(state, tasks, boundaries);
   const byTaskId = new Map(tasks.map((task) => [task.taskId, task]));
   for (const [taskId, entry] of planning.tasks) {
     const task = byTaskId.get(taskId);
@@ -149,7 +157,7 @@ export function buildWorkflow(state, releaseSummary) {
       !latest || row.observedAt > latest.observedAt ? row : latest, null);
     return {
       projectId: project.id, goal: plan?.goal || project.description || null,
-      acceptedCount: projectTasks.filter((task) => task.stage === 'accepted').length,
+      acceptedCount: projectTasks.filter((task) => task.stage === 'accepted' && !task.boundaryIssue).length,
       confirmedCount: projectTasks.filter((task) => !['draft', 'scope_hold'].includes(task.stage)).length,
       readyCount: projectTasks.filter((task) => task.stage === 'ready_for_review').length,
       taskCount: projectTasks.length, inactiveCount: (tasksByProject.get(project.id)?.length ?? 0) - projectTasks.length,

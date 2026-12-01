@@ -73,7 +73,8 @@ test('commercial changes hold only related work and facts remain independent', a
   const { result: unaffected } = await action('task.create', { projectId: engagement.projectId, title: 'Unrelated', criteria: ['Boundary reads'] });
   const task = (await store.read()).tasks.find((item) => item.id === engagement.initialTaskId);
   assert.equal(task.description, '');
-  await action('task.confirm', { id: task.id, expectedRevision: 1, description: 'Create tickets', criteria: ['User can create tickets'] });
+  await action('task.confirm', { id: task.id, expectedRevision: 1, description: 'Create tickets', criteria: ['User can create tickets'],
+    criterionRules: [{ criterion: 'User can create tickets', source: 'owner_observation', environment: 'local', requiresAttachment: true }] });
   const { result: handoff } = await action('handoff.create', { taskId: task.id });
   assert.equal(JSON.stringify(handoff).includes('private@example.invalid'), false);
   const report = createReport(handoff);
@@ -84,7 +85,8 @@ test('commercial changes hold only related work and facts remain independent', a
   await action('delivery.submit', report, 409);
   await action('task.correct', { id: task.id, expectedRevision: 1, direction: 'Must respect scope hold' }, 409);
   await action('task.confirm', { id: task.id, expectedRevision: 1 }, 409);
-  await action('task.confirm', { id: task.id, expectedRevision: 1, criteria: ['User can assign tickets'] });
+  await action('task.confirm', { id: task.id, expectedRevision: 1, criteria: ['User can assign tickets'] }, 409);
+  await action('task.confirm', { id: task.id, expectedRevision: 1, criteria: ['User can assign tickets'], criterionRules: [] });
   await action('delivery.submit', report, 409);
   await action('engagement.observe', { id: engagement.id, type: 'acceptance', notes: 'Synthetic client acceptance.' });
   await action('engagement.observe', { id: engagement.id, type: 'handover', notes: 'Synthetic documents provided.' });

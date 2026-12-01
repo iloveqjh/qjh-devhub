@@ -40,9 +40,8 @@ const projectCards = computed(() => props.projects.map(project => {
     <template v-if="firstUse">
       <header class="welcome">
         <div class="welcome-copy">
-          <span class="welcome-subtitle">AI 项目工作台</span>
-          <h1>把任务交给 AI，<br class="desktop-break" />看进度、验结果</h1>
-          <p>先用模拟账单走一遍，无需连接 AI。</p>
+          <h1>换个 AI 对话，<br class="desktop-break" />接着做同一项任务</h1>
+          <p>把当前要求和完成标准一起交过去。拿到结果后，逐项核对。</p>
           <div class="button-row">
             <button type="button" class="button primary" :disabled="busy" @click="$emit('open-example')">
               {{ hasSample ? '继续账单示例' : '体验账单示例' }}<Icon name="arrow" :size="17" />
@@ -65,7 +64,7 @@ const projectCards = computed(() => props.projects.map(project => {
           <p class="home-task-title">{{ next.task.title }}</p>
           <p class="home-task-context">{{ projectById.get(next.task.projectId).name }} · {{ next.progress.label }}</p>
         </div>
-        <a class="button primary" :href="'#projects/task/' + next.task.id">{{ next.progress.action }}<Icon name="arrow" :size="17" /></a>
+        <a class="button primary" :href="'#projects/task/' + next.task.id + (next.progress.action === '打开任务说明' ? '/handoff' : '')">{{ next.progress.action }}<Icon name="arrow" :size="17" /></a>
       </section>
       <section v-else-if="!relevantTasks.length" class="panel home-next" aria-labelledby="home-next-title">
         <div class="home-next-copy"><h2 id="home-next-title">{{ projectEntries.get(projectCards[0].project.id)?.inactiveCount ? '当前没有进行中的任务' : '添加第一项任务' }}</h2><p class="home-task-context">{{ projectCards[0].project.name }}</p></div>
@@ -115,7 +114,6 @@ const projectCards = computed(() => props.projects.map(project => {
 .welcome { padding: clamp(24px, 5vw, 60px); border: 1px solid #e4dff4; border-radius: 16px; background: linear-gradient(120deg, #f1edfd, #fbfaff); }
 .welcome h1 { font-size: clamp(28px, 4vw, 48px); line-height: 1.25; font-weight: 750; letter-spacing: -.035em; color: #251a47; }
 .welcome-copy > p { margin: 13px 0 22px; color: #514964; font-size: 15px; line-height: 1.6; }
-.welcome-subtitle { display: block; margin-bottom: 10px; color: #514964; font-size: 14px; }
 .welcome .button, .home-next .button { min-height: 44px; padding-inline: 14px; }
 .home-list ul, .home-projects ul { list-style: none; margin: 0; padding: 0; }
 .home-heading { margin-bottom: 0; }
