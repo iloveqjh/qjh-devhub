@@ -1,6 +1,6 @@
 # QJH DevHub implementation scope
 
-Start with [AI 接手指南](docs/AI接手指南.md). It gives separate entry points for maintaining DevHub itself and continuing a task tracked by DevHub.
+Choose the entry that matches the user’s request. [AI 项目评估报告](docs/AI项目评估报告.md) maps product claims to source, tests and verification limits for reading or reviewing the repository. [AI 接手指南](docs/AI接手指南.md) covers maintaining DevHub itself and continuing a task tracked by it.
 
 - Work in this standalone repository and dedicated QJH DevHub test instances. Use synthetic data in all tests and previews.
 - Maintain one shared task, revision, delivery, evidence and release path. Commercial facts and discovery observations use separate records and permissions.
