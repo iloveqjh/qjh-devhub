@@ -49,7 +49,7 @@ function exitSummary(exit) {
 <template>
   <section id="managed-codex" class="panel managed-codex" aria-labelledby="managed-codex-heading" tabindex="-1">
     <header class="panel-header"><h2 id="managed-codex-heading"><Icon name="run" :size="18" />Codex 执行</h2></header>
-    <div v-if="current" class="detail-record">
+    <div v-if="current" :id="`managed-run-${current.id}`" class="detail-record" tabindex="-1">
       <div class="record-title"><h3>任务修订 {{ current.revision }}<template v-if="current.attempt > 1"> · 第 {{ current.attempt }} 次尝试</template></h3>
         <span class="badge" :class="`badge-${codexStatus[current.status]?.[1] || 'neutral'}`">{{ codexStatus[current.status]?.[0] || current.status }}</span>
       </div>
@@ -93,7 +93,7 @@ function exitSummary(exit) {
     </div>
     <details v-if="history.length" class="detail-record managed-history" :open="Boolean(uncertainHistory)">
       <summary>历史运行（{{ history.length }}）</summary>
-      <div v-for="run in history" :key="run.id" class="subline"><strong>修订 {{ run.revision }}</strong><span>{{ run.replaceable === true ? '旧安排失效' : codexStatus[run.status]?.[0] || run.status }}<small v-if="run.reason">{{ run.reason }}</small></span>
+      <div v-for="run in history" :id="`managed-run-${run.id}`" :key="run.id" class="subline" tabindex="-1"><strong>修订 {{ run.revision }}</strong><span>{{ run.replaceable === true ? '旧安排失效' : codexStatus[run.status]?.[0] || run.status }}<small v-if="run.reason">{{ run.reason }}</small></span>
         <button v-if="run.status === 'stale' && run.uncertain" type="button" class="text-button" :disabled="busy || !enabled" @click="$emit('release', run)">核对旧运行</button><time v-else>{{ formatTime(run.updatedAt || run.createdAt) }}</time>
       </div>
     </details>

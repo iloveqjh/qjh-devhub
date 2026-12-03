@@ -178,8 +178,10 @@ export function planningContext(state, task) {
   const plan = state.projects.find((project) => project.id === task.projectId)?.planning?.active;
   const milestone = plan?.milestones.find((entry) => entry.tasks.some(({ taskId }) => taskId === task.id));
   if (!milestone) return null;
+  const dependencyTitles = [];
   const dependencyCommits = milestone.tasks.find(({ taskId }) => taskId === task.id).dependsOn.flatMap((taskId) => {
     const dependency = state.tasks.find((entry) => entry.id === taskId && entry.projectId === task.projectId);
+    if (dependency && task.workKind === 'integration') dependencyTitles.push({ taskId, title: dependency.title });
     const candidate = currentCandidate(state, dependency);
     const delivery = candidate && state.deliveries.find((entry) => entry.id === candidate.deliveryId &&
       entry.taskId === taskId && entry.projectId === task.projectId && entry.revision === dependency.revision);
@@ -188,7 +190,7 @@ export function planningContext(state, task) {
   });
   return { planRevision: plan.revision, goal: plan.goal, inScope: plan.inScope, outOfScope: plan.outOfScope,
     milestone: { id: milestone.id, title: milestone.title, outcome: milestone.outcome }, dependencyCommits,
-    dependencyCandidates: dependencyCandidates(state, task) };
+    dependencyCandidates: dependencyCandidates(state, task), ...(dependencyTitles.length && { dependencyTitles }) };
 }
 
 export function buildPlanning(state, workflowTasks, boundaries) {

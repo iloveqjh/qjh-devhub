@@ -5,7 +5,7 @@ import { applyAction } from '../src/core.mjs';
 import { parseManualDelivery } from '../src/delivery-json.mjs';
 import { createApp } from '../src/server.mjs';
 import { createStore } from '../src/store.mjs';
-import { localFileDelivery, manualHandoffInstructions } from '../web/src/handoff-view.js';
+import { localFileDelivery, manualHandoffInstructions, manualReportInstructions } from '../web/src/handoff-view.js';
 
 test('manual JSON reports check decoded field names per object and point to the editable line', () => {
   const valid = { rows: [{ label: '甲' }, { label: '乙' }], summary: 'JSON 示例 {"label": "文字"}', nested: { summary: '独立字段' } };
@@ -13,10 +13,13 @@ test('manual JSON reports check decoded field names per object and point to the 
   const wrapped = '\x60\x60\x60json\n' + JSON.stringify(valid) + '\n\x60\x60\x60';
   assert.deepEqual(parseManualDelivery('说明\n\n' + wrapped + '\n\n补充信息'), valid);
   assert.throws(() => parseManualDelivery(wrapped + '\n\n' + wrapped), /找到多份 JSON/);
+  const untagged = wrapped.replace('\x60\x60\x60json', '\x60\x60\x60');
+  assert.deepEqual(parseManualDelivery('说明\r\n' + untagged + '\r\n结束'), valid);
+  assert.throws(() => parseManualDelivery(untagged + '\n\n' + wrapped), /找到多份 JSON/);
   const edited = '\x60\x60\x60json\r\n{\r\n  "rows": [{"label": "甲",\r\n            "\\u006cabel": "合成"}]\r\n}\r\n\x60\x60\x60';
   assert.throws(() => parseManualDelivery(edited), { statusCode: 400, message: /第 4 行、第 13 列的字段 "label" 重复/ });
   assert.throws(() => parseManualDelivery('说明\r\n' + edited), { statusCode: 400, message: /第 5 行、第 13 列的字段 "label" 重复/ });
-  assert.throws(() => parseManualDelivery('{"summary"'), /读不到交付报告/);
+  assert.throws(() => parseManualDelivery('已做好，见附件。'), /没有找到交付报告.*添加成品文件/);
 });
 
 test('owner and agent reject ambiguous reports without writing and accept the corrected submission once', async (t) => {
@@ -68,6 +71,15 @@ test('owner and agent reject ambiguous reports without writing and accept the co
   assert.equal(template.reportId, 'new-report-fixture');
   assert.equal(template.handoffId, report.handoffId);
   assert.equal(template.inputDigest, report.inputDigest);
+  const formatOnly = manualReportInstructions({
+    ...handoff, selectedContext: [{ title: '合成内部记录', notes: 'SYN-PRIVATE-42' }],
+    correction: { revision: handoff.revision, priorProgress: { summary: 'SYN-PRIOR-RESULT' } },
+  });
+  assert.doesNotMatch(formatOnly, /SYN-PRIVATE-42|SYN-PRIOR-RESULT/);
+  const resend = parseManualDelivery(formatOnly.slice(formatOnly.lastIndexOf('\n{') + 1));
+  assert.equal(resend.handoffId, handoff.id);
+  assert.equal(resend.revision, handoff.revision);
+  assert.equal(resend.inputDigest, handoff.inputDigest);
   const repaired = { ...template, summary: editedReport.summary };
   assert.equal((await post(receiveUrl, ownerHeaders, repaired)).statusCode, 200);
   assert.equal((await post(receiveUrl, ownerHeaders, repaired)).json().result.duplicate, true);

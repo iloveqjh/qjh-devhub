@@ -1,4 +1,5 @@
 import { request } from 'node:http';
+import { buildReworkFixture, reworkMode, reviewReworkFixture } from './synthetic-rework.mjs';
 
 const WORKER = Object.freeze({ actor: 'worker' });
 const LOOPBACK = '127.0.0.1';
@@ -247,7 +248,7 @@ function simulatedReviewer(input) {
   };
 }
 
-export function createRunner({ read, apply, modelName, modelDigest, localOnly = false, onError }) {
+export function createRunner({ read, apply, modelName, modelDigest, localOnly = false, syntheticRework = false, onError }) {
   const configuredModel = configuredLocalModel({ modelName, modelDigest, localOnly });
   let scheduled;
   let inFlight;
@@ -271,7 +272,8 @@ export function createRunner({ read, apply, modelName, modelDigest, localOnly = 
     const state = await read();
     if (state.runs.some(run => run.status === 'running')) return null;
     const providerPaused = state.runs.some(run => run.capacityUnconfirmed);
-    const next = state.runs.find(run => run.status === 'queued' && !(providerPaused && run.mode === 'ollama'));
+    const next = state.runs.find(run => run.status === 'queued' && !(providerPaused && run.mode === 'ollama') &&
+      (run.mode !== reworkMode || syntheticRework));
     if (!next || execution.controller.signal.aborted) return null;
 
     execution.id = next.id;
@@ -296,6 +298,19 @@ export function createRunner({ read, apply, modelName, modelDigest, localOnly = 
 
     try {
       const input = readTaskInput(run);
+      if (run.mode === reworkMode) {
+        await verifyActive(execution);
+        const persisted = run.steps[0];
+        const builder = validateBuilder(persisted?.output ?? buildReworkFixture(Boolean(run.retryOf)));
+        if (!persisted) await apply('run.step', { ...identity, role: 'builder', output: builder }, WORKER);
+        await verifyActive(execution);
+        if (!run.steps[1]) {
+          const review = reviewReworkFixture(builder.artifact);
+          await apply('run.step', { ...identity, role: 'reviewer', output: review }, WORKER);
+        }
+        await verifyActive(execution);
+        return (await apply('run.finish', identity, WORKER)).result;
+      }
       if (run.mode !== 'fixture' && run.mode !== 'ollama') {
         throw new RunError('未知的工作流运行模式。');
       }

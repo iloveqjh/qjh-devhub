@@ -120,6 +120,9 @@ test('integration requires two different feature results and rechecks changed bo
   const handoff = open();
   assert.deepEqual(new Set(handoff.workBoundary.dependencies.map(item => item.taskId)), new Set([first.id, second.id]));
   assert.equal(handoff.planningContext.dependencyCommits.length, 2);
+  const instructions = manualHandoffInstructions(handoff);
+  assert.ok(instructions.includes('导入课表 · ' + first.id + ' · 提交 ' + 'a'.repeat(40)));
+  assert.ok(instructions.includes('显示变更 · ' + second.id + ' · 提交 ' + 'b'.repeat(40)));
   const grant = act('grant.create', { handoffId: handoff.id });
   const moveTo = feature('合成模块', 'module');
   act('feature.update', { id: firstLeaf.id, expectedRevision: firstLeaf.revision, parentId: moveTo.id });
@@ -128,6 +131,29 @@ test('integration requires two different feature results and rechecks changed bo
   assert.equal(firstCandidate.decisions.at(-1).decision, 'accept');
   assert.equal(safeState(state).workflow.tasks.find(item => item.taskId === first.id).boundaryIssue, 'changed');
   assert.equal(safeState(state).workflow.tasks.find(item => item.taskId === joint.id).stage, 'dependency_wait');
+});
+
+test('a large integration keeps the original payload limit and requested materials when display names exceed it', () => {
+  const state = emptyState();
+  const act = (name, payload) => action(state, name, payload);
+  const project = act('project.create', { name: '合成项目', structureMode: 'modular' });
+  const feature = name => act('feature.create', { projectId: project.id, name, kind: 'feature' });
+  const leaves = [feature('通知'), feature('课表')];
+  const predecessors = Array.from({ length: 30 }, (_, index) =>
+    task(act, project, '前置' + index + '验'.repeat(132), leaves[index % 2]));
+  const integration = task(act, project, '合成联调', feature('首页'), 'integration');
+  const dependsOn = predecessors.map(entry => entry.id);
+  act('project.plan.save', { projectId: project.id, expectedRevision: 0, goal: '核对前置验收', inScope: '合成数据', outOfScope: '发布',
+    milestones: [{ title: '联调', tasks: [...dependsOn.map(taskId => ({ taskId })), { taskId: integration.id, dependsOn }] }] });
+  act('project.plan.approve', { projectId: project.id, expectedRevision: 1 });
+  for (const entry of predecessors) accept(act, entry);
+  const selectedMemoryIds = Array.from({ length: 3 }, (_, index) => act('memory.add', {
+    projectId: project.id, kind: 'note', title: '测试资料 ' + index, notes: '合'.repeat(4600), source: '合成样本', shareInHandoff: true,
+  }).id);
+  const handoff = act('handoff.create', { taskId: integration.id, selectedMemoryIds });
+  assert.equal(handoff.planningContext.dependencyTitles, undefined);
+  assert.equal(handoff.planningContext.dependencyCandidates.length, 30);
+  assert.deepEqual(handoff.selectedContext.map(entry => entry.id), selectedMemoryIds);
 });
 
 test('old handoffs remain historical after enabling modular mode or splitting a leaf on persisted API', async t => {

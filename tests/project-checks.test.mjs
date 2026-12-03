@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { createCodexExecutor, readManagedTests } from '../src/codex-runner.mjs';
-import { applyAction } from '../src/core.mjs';
+import { applyAction, safeState } from '../src/core.mjs';
 import { evaluateEvidence, managedCheckEnvironment, managedCheckId, managedCheckSource } from '../src/project-checks.mjs';
 import { emptyState } from '../src/store.mjs';
 
@@ -67,6 +67,52 @@ test('current evidence uses the bound managed receipt and distinguishes old and 
   state.attachments.push({ id: 'file', evidenceId: 'current', sha256: 'content-hash' });
   assert.equal(evaluate(new Set()).status, 'insufficient');
   assert.equal(evaluate(new Set(['file'])).status, 'ready');
+});
+
+test('replacing a handoff labels its managed check historical while preserving run recovery', () => {
+  const state = emptyState();
+  const act = (action, data, name = 'owner', options = {}) =>
+    applyAction(state, action, data, { name }, { codexEnabled: true, ...options });
+  const project = act('project.create', { name: '合成交接与验收' });
+  const task = act('task.create', { projectId: project.id, title: '核对复跑', criteria: [technical], baselineRef: baseline });
+  act('task.confirm', { id: task.id, expectedRevision: task.revision, criterionRules: [rule] });
+  const first = act('handoff.create', { taskId: task.id });
+  const beginDiagnosis = (handoff) => act('task.diagnosis.set', { taskId: task.id, handoffId: handoff.id,
+    enabled: true, expectedRevision: handoff.revision, expectedRoundId: null });
+  const firstRound = beginDiagnosis(first);
+  const run = act('codex.start', { taskId: task.id, expectedRevision: task.revision });
+  act('codex.claim', { id: run.id }, 'codex_worker');
+  const attempt = { id: run.id, attempt: run.attempt };
+  act('codex.step', { ...attempt, phase: 'verifying', checkResult: {
+    checkId: managedCheckId, commit, status: 'failed', reason: '旧交接的固定检查失败',
+  } }, 'codex_worker');
+  act('codex.fail', { ...attempt, reason: '固定检查失败' }, 'codex_worker');
+  const receipt = run.checkResults[0];
+  const view = () => safeState(state, false, true).workflow.tasks[0];
+  assert.equal(view().checks[0].status, 'failed');
+  assert.equal(view().checks[0].receiptId, receipt.id);
+  assert.equal(view().diagnosis.evidence[0].relevance, 'current');
+
+  const second = act('handoff.create', { taskId: task.id });
+  const secondRound = beginDiagnosis(second);
+  assert.equal(second.revision, first.revision);
+  const current = view();
+  assert.equal(current.handoffId, second.id);
+  assert.equal(current.diagnosis.round.id, secondRound.id);
+  assert.deepEqual(current.diagnosis.evidence, []);
+  assert.equal(current.diagnosis.history[0].round.id, firstRound.id);
+  assert.equal(current.diagnosis.history[0].evidence[0].id, receipt.id);
+  assert.equal(current.diagnosis.history[0].evidence[0].relevance, 'historical');
+  assert.equal(current.stage, 'blocked');
+  assert.equal(current.label, '旧交接的受管运行待处理');
+  assert.deepEqual(current.checks[0], { criterion: technical, source: managedCheckSource, environment: managedCheckEnvironment,
+    runId: run.id, handoffId: first.id, status: 'stale', reason: '这条受管检查来自旧交接，当前交接尚无对应结果。',
+    nextAction: 'correct' });
+
+  assert.equal(evaluateEvidence(state, null, task).checks[0].receiptId, receipt.id);
+  assert.equal(act('codex.start', { taskId: task.id, expectedRevision: task.revision, handoffId: second.id }).id, run.id);
+  assert.equal(state.codexRuns.length, 1);
+  assert.throws(() => act('codex.resume', { id: run.id }), /确认旧执行已停止/);
 });
 
 test('an Owner and a manual delivery cannot write or impersonate the managed check', () => {

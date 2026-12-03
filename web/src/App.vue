@@ -9,9 +9,13 @@ import ProjectPlan from './ProjectPlan.vue'
 import WorkflowPanel from './WorkflowPanel.vue'
 import TaskChecks from './TaskChecks.vue'
 import HomeOverview from './HomeOverview.vue'
+import DeliveryPilot from './DeliveryPilot.vue'
 import AiConnectionHelp from './AiConnectionHelp.vue'
+import TaskDiagnosis from './TaskDiagnosis.vue'
 import { parseManualDelivery } from '../../src/delivery-json.mjs'
-import { handoffWorkOrder, localFileArtifact, localFileDelivery, manualHandoffInstructions } from './handoff-view'
+import { failedReviewChecks, priorConstraints } from '../../src/handoff-context.mjs'
+import { deliveryDraftSuggestion } from '../../src/intake-draft.mjs'
+import { diagnosisInstructions, handoffWorkOrder, localFileArtifact, localFileDelivery, localHandoffInstructions, localHandoffProgress, manualHandoffInstructions, manualReportInstructions } from './handoff-view'
 import { projectProgress, sortProjectActions, taskProgress } from './workspace-view'
 
 const navigation = [
@@ -20,7 +24,9 @@ const navigation = [
   { id: 'ideas', label: '想法与实验', icon: 'idea' },
   { id: 'business', label: '客户与交付', icon: 'business' },
 ]
-const primaryNavigation = navigation.slice(0, 2)
+const intakeNavigation = { id: 'intake', label: '交付对话', icon: 'queue' }
+const primaryNavigation = computed(() => data.value.intakeEnabled
+  ? [navigation[0], intakeNavigation, navigation[1]] : navigation.slice(0, 2))
 const moreNavigation = navigation.slice(2)
 const projectSections = [
   { id: 'tasks', path: '', label: '任务', icon: 'queue' },
@@ -33,7 +39,7 @@ const statusNames = {
   discovery: '调研中', engaged: '交付中', draft: '草稿', confirmed: '已确认', handed_off: '已交接',
   delivered: '已交付', accepted: '已验收', returned: '已退回', needs_changes: '待修改',
   insufficient: '证据不足', blocked: '有阻碍', awaiting_approval: '待批准', queued: '排队中',
-  running: '运行中', succeeded: '运行完成', failed: '失败', interrupted: '已中断', cancelled: '已取消',
+  running: '运行中', succeeded: '运行完成', reworked: '已自动退修', failed: '失败', interrupted: '已中断', cancelled: '已取消',
   stale: '已失效', expired: '已过期', pass: '通过', fail: '未通过', pending: '待复查',
   support: '支持假设', contradict: '不支持', inconclusive: '待验证',
   acceptance: '客户验收', handover: '交接记录', payment: '实际到账',
@@ -48,7 +54,12 @@ const statusColors = {
 }
 const managedEvidenceSource = 'local_codex_verifier'
 const managedEvidenceEnvironment = 'windows-mxc'
-const evidenceSourceLabels = { owner_observation: '人工观察', local_check: '合成内置检查', [managedEvidenceSource]: 'QJH DevHub 受管测试' }
+const intakeEvidenceSource = 'intake_independent_reviewer'
+const systemEvidence = source => source === managedEvidenceSource || source === intakeEvidenceSource
+const environmentLabels = { 'desktop-review': '本地复核', 'local-fixture': '合成演练', 'windows-mxc': 'Windows 受管复跑',
+  'codex-independent-local-review': '本机 Codex 独立复查' }
+const evidenceSourceLabels = { owner_observation: '人工观察', local_check: '合成内置检查', [managedEvidenceSource]: 'QJH DevHub 受管测试',
+  [intakeEvidenceSource]: '独立 Codex 复查' }
 const resumableCodexStates = new Set(['interrupted', 'failed', 'cancelled'])
 const ideaGoals = [
   { value: 'self-use', label: '个人使用' },
@@ -80,10 +91,18 @@ const taskLimits = ref({})
 let poll
 let pollActive = false
 let stateRequest = 0
+let stateTag = ''
+let stateTagTask
+const loadedDiagnosisTask = ref()
+const workspaceTime = ref(Date.now())
 let noticeTimeout
 let lastTrigger
 
-const selectedPage = computed(() => navigation.find(item => item.id === route.value.page) || navigation[0])
+const selectedPage = computed(() => [...primaryNavigation.value, ...moreNavigation].find(item => item.id === route.value.page) || navigation[0])
+const diagnosisTaskScope = computed(() => {
+  const { page, kind, id } = route.value
+  return page === 'projects' && kind === 'task' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id) ? id : ''
+})
 const project = computed(() => data.value.projects.find(item => item.id === route.value.id))
 const task = computed(() => data.value.tasks.find(item => item.id === route.value.id))
 const taskProject = computed(() => data.value.projects.find(item => item.id === task.value?.projectId))
@@ -108,9 +127,17 @@ const taskFeatureOptions = computed(() => data.value.features.filter(item => ite
   (taskProject.value?.structureMode !== 'modular' || isAssignableFeature(item))))
 const sourceEngagement = computed(() => data.value.engagements.find(item => item.id === task.value?.engagementId))
 const idea = computed(() => data.value.ideas.find(item => item.id === route.value.id))
+const pendingRequests = computed(() => data.value.ideas.filter(item => item.deliveryRequest && item.status === 'inbox').slice().reverse())
+const heldRequests = computed(() => data.value.ideas.filter(item => item.deliveryRequest && ['paused', 'archived'].includes(item.status)).slice().reverse())
+const discoveryIdeas = computed(() => data.value.ideas.filter(item => !item.deliveryRequest))
 const opportunity = computed(() => data.value.opportunities.find(item => item.id === route.value.id))
 const engagement = computed(() => data.value.engagements.find(item => item.id === opportunity.value?.engagementId || item.opportunityId === opportunity.value?.id))
 const taskHandoffs = computed(() => data.value.handoffs.filter(item => item.taskId === task.value?.id))
+const taskHandoffReads = computed(() => {
+  const ids = new Set(taskHandoffs.value.map(item => item.id))
+  return new Map(data.value.audit.filter(item => item.action === 'handoff.read' && item.actor === 'agent' && ids.has(item.target))
+    .map(item => [item.target, item.createdAt]))
+})
 const taskDeliveries = computed(() => data.value.deliveries.filter(item => item.taskId === task.value?.id))
 const taskCandidates = computed(() => data.value.candidates.filter(item => item.taskId === task.value?.id))
 const taskRuns = computed(() => data.value.runs.filter(item => item.taskId === task.value?.id))
@@ -138,22 +165,36 @@ const taskHistoryHits = computed(() => {
   const query = taskSearchQuery.value
   const hits = new Map()
   if (!query || !project.value) return hits
-  const collect = (taskId, values) => {
-    if (hits.has(taskId)) return
+  const collect = (taskId, values, label, revision, focus) => {
     for (const value of values) {
       const index = value?.toLowerCase().indexOf(query) ?? -1
       if (index < 0) continue
       const start = Math.max(0, index - 23)
       const end = Math.min(value.length, index + query.length + 28)
-      hits.set(taskId, (start ? '…' : '') + value.slice(start, end) + (end < value.length ? '…' : ''))
+      const snippet = (start ? '…' : '') + value.slice(start, end) + (end < value.length ? '…' : '')
+      const match = { text: `${label} · 修订 ${revision} · ${snippet}`, focus }
+      const matches = hits.get(taskId)
+      if (matches) matches.push(match)
+      else hits.set(taskId, [match])
       break
     }
   }
   const belongs = item => item.projectId === project.value.id
-  for (const item of data.value.deliveries.slice().reverse().filter(belongs)) collect(item.taskId, [item.summary, item.artifact?.label, item.artifact?.commit])
-  for (const item of data.value.candidates.slice().reverse().filter(belongs)) collect(item.taskId, item.decisions.slice().reverse().map(entry => entry.reason))
+  for (const item of data.value.deliveries.slice().reverse().filter(belongs)) collect(item.taskId, [item.summary, item.artifact?.label, item.artifact?.commit], '交付', item.revision, `delivery-${item.id}`)
+  const candidates = new Map(data.value.candidates.filter(belongs).map(item => [item.id, item]))
+  for (const item of [...candidates.values()].reverse()) collect(item.taskId, item.decisions.slice().reverse().map(entry => entry.reason), '验收决定', item.revision, `candidate-${item.id}`)
+  for (const entry of data.value.evidence.slice().reverse()) {
+    const candidate = candidates.get(entry.candidateId)
+    if (candidate) collect(candidate.taskId, [entry.notes], '验收证据', candidate.revision, `evidence-${entry.id}`)
+  }
   return hits
 })
+const additionalHistoryHits = computed(() => projectTasks.value.flatMap(task =>
+  (taskHistoryHits.value.get(task.id) ?? []).slice(1).map(match => ({ task, ...match }))))
+function projectTaskLink(taskId, fallback = '') {
+  const focus = taskHistoryHits.value.get(taskId)?.[0].focus || fallback
+  return `#projects/task/${taskId}${focus ? '/' + focus : ''}`
+}
 const matchingTaskIds = computed(() => {
   const query = taskSearchQuery.value
   if (!query) return null
@@ -171,7 +212,7 @@ const projectTaskGroups = computed(() => [
   return { label: group.label, count: entries.length, entries: entries.slice(0, taskLimits.value[group.label] ?? taskPageSize) }
 }).filter(group => group.count))
 watch([taskQuery, () => project.value?.id], () => { taskLimits.value = {} })
-watch(() => project.value?.id, () => { taskQuery.value = '' })
+watch(() => project.value?.id ?? taskProject.value?.id, () => { taskQuery.value = '' })
 const projectNext = computed(() => projectActions.value[0])
 const projectCounts = computed(() => projectProgress(projectWorkflow.value))
 const featuredTaskId = computed(() => project.value?.onboardingExample?.taskId ?? projectNext.value?.task.id)
@@ -184,6 +225,8 @@ const selectedFeature = computed(() => projectSection.value === 'map' && route.v
 const currentHandoff = computed(() => taskHandoffs.value.find(item => item.id === taskWorkflow.value?.handoffId && item.revision === task.value?.revision))
 const canSimulate = computed(() => Boolean(exampleTask.value && !taskBlocked.value && ['ready_to_handoff', 'waiting'].includes(taskWorkflow.value?.stage)))
 const handoffInstructions = computed(() => currentHandoff.value && !taskBlocked.value ? manualHandoffInstructions(currentHandoff.value) : '')
+const localConnection = computed(() => currentHandoff.value && !taskBlocked.value && !data.value.intakeReadOnly ?
+  localHandoffProgress(currentHandoff.value, data.value.grants, data.value.audit, taskDeliveries.value, workspaceTime.value) : null)
 const latestManagedRun = computed(() => taskCodexRuns.value.findLast(item => item.revision === task.value?.revision &&
   ((item.handoffEpoch ?? 0) === (task.value.handoffEpoch ?? 0) || item.candidateId && item.candidateId === task.value.currentCandidateId)))
 const managedRun = computed(() => latestManagedRun.value?.replaceable === true ? null : latestManagedRun.value)
@@ -201,6 +244,16 @@ const uncertainRun = computed(() => data.value.codexRuns.find(item => item.uncer
 const blockingCodexTask = computed(() => data.value.tasks.find(item => item.id === uncertainRun.value?.taskId && item.id !== task.value?.id))
 const taskBlocked = computed(() => Boolean(task.value?.scopeHold || taskWorkflow.value?.unmetDependencyIds?.length ||
   taskWorkflow.value?.stage === 'dependency_changed' || taskWorkflow.value?.boundaryIssue))
+const diagnosisLoaded = computed(() => loadedDiagnosisTask.value === diagnosisTaskScope.value)
+const taskDiagnosis = computed(() => diagnosisLoaded.value ? taskWorkflow.value?.diagnosis : undefined)
+const canSetTaskDiagnosis = computed(() => Boolean(diagnosisLoaded.value && currentHandoff.value && !taskInactive.value && !taskBlocked.value &&
+  !data.value.intakeReadOnly && !taskProject.value?.onboardingExample && !intakeTask.value &&
+  !['inbox', 'accepted', 'needs_changes'].includes(task.value.status)))
+const diagnosisRound = computed(() => {
+  const round = taskDiagnosis.value?.round
+  return taskDiagnosis.value?.active && round && round.handoffId === currentHandoff.value?.id && round.revision === task.value?.revision ? round : null
+})
+const currentDiagnosisInstructions = computed(() => canSetTaskDiagnosis.value && diagnosisRound.value ? diagnosisInstructions(diagnosisRound.value) : '')
 const canStartManaged = computed(() => Boolean(data.value.codexEnabled && task.value && !taskProject.value?.onboardingExample && !taskBlocked.value && !managedRun.value && !uncertainRun.value &&
   ['ready_to_handoff', 'waiting'].includes(taskWorkflow.value?.stage) && !taskWorkflow.value?.deliveryId))
 const taskPlanPlacements = computed(() => {
@@ -226,7 +279,7 @@ const directionHistory = computed(() => {
   if (!task.value) return []
   const { id, projectId } = task.value
   return [
-    ...data.value.directionReports.filter(item => item.taskId === id && item.projectId === projectId && item.id !== taskWorkflow.value?.latestDirection?.id),
+    ...data.value.directionReports.filter(item => item.taskId === id && item.projectId === projectId && !item.diagnosis && item.id !== taskWorkflow.value?.latestDirection?.id),
     ...data.value.corrections.filter(item => item.taskId === id && item.projectId === projectId && item.id !== taskWorkflow.value?.latestCorrection?.id)
       .map(item => ({ ...item, kind: 'correction' })),
   ].sort((first, second) => second.createdAt.localeCompare(first.createdAt))
@@ -234,11 +287,22 @@ const directionHistory = computed(() => {
 const projectOptions = computed(() => data.value.projects.filter(item => item.activity !== 'archived').map(item => ({ value: item.id, label: item.name })))
 const projectMemory = computed(() => data.value.memory.filter(item => item.projectId === project.value?.id &&
   [item.title, item.notes, item.source].some(text => text.toLowerCase().includes(memoryQuery.value.trim().toLowerCase()))).slice().reverse())
-const shareableMemory = computed(() => data.value.memory.filter(item => item.projectId === task.value?.projectId &&
-  item.shareInHandoff && !item.supersededBy && (!item.validUntil || new Date(item.validUntil) >= new Date())))
+const shareableMemoryFor = projectId => data.value.memory.filter(item => item.projectId === projectId &&
+  item.shareInHandoff && !item.supersededBy && (!item.validUntil || Date.parse(item.validUntil) >= workspaceTime.value))
+const shareableMemory = computed(() => shareableMemoryFor(task.value?.projectId))
 const memoryKinds = [{ value: 'note', label: '项目资料' }, { value: 'decision', label: '已记录的决定' }, { value: 'observation', label: '观察记录' }]
 const releaseKinds = [{ value: 'published', label: '观察到发布' }, { value: 'reverted', label: '观察到回滚' }, { value: 'observed', label: '记录现象' }]
 const releaseLabel = kind => kind === 'conflict' ? '观察冲突' : (releaseKinds.find(item => item.value === kind)?.label || '发布观察')
+function releaseClaim(event) {
+  const outcome = event.outcome ?? event.status
+  if (!event.sourceRef && outcome === 'published') return '发布待核实'
+  if (!event.sourceRef && outcome === 'reverted') return '回滚待核实'
+  return releaseLabel(outcome)
+}
+function releaseVersion(event) {
+  if (event.runningVersion) return `运行版本 · ${event.runningVersion}`
+  return ['published', 'reverted'].includes(event.outcome ?? event.status) ? '运行版本未核实' : ''
+}
 const releaseClock = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const candidateRefs = computed(() => new Map(data.value.candidates.map(item => [item.id, item])))
 const environmentRecords = computed(() => {
@@ -262,10 +326,20 @@ const journeyStep = computed(() => {
   const stage = taskWorkflow.value?.stage
   if (stage === 'accepted') return 3
   if (['reported', 'missing_evidence', 'blocked', 'ready_for_review'].includes(stage)) return 2
-  return ['ready_to_handoff', 'waiting'].includes(stage) ? 1 : 0
+  return ['ready_to_handoff', 'waiting', 'owner_decision'].includes(stage) ? 1 : 0
 })
 const taskReviewDeliveryId = computed(() =>
   taskCandidates.value.find(candidate => candidate.id === taskWorkflow.value?.candidateId)?.deliveryId ?? taskWorkflow.value?.deliveryId)
+const intakeForTask = computed(() => data.value.intake?.items.find(item => item.taskId === task.value?.id))
+const intakeTask = computed(() => Boolean(intakeForTask.value || taskWorkflow.value?.intakeAcceptance !== undefined))
+const taskPrerequisites = computed(() => (taskWorkflow.value?.dependsOn ?? []).map(id => {
+  const record = data.value.tasks.find(item => item.id === id)
+  const ready = !taskWorkflow.value.unmetDependencyIds?.includes(id)
+  const candidate = ready && data.value.candidates.find(item => item.id === record?.currentCandidateId && item.status === 'accepted')
+  const artifact = candidate && data.value.deliveries.find(item => item.id === candidate.deliveryId)?.artifact
+  return { id, title: record?.title || '前置任务', ready, candidateId: candidate?.id,
+    version: artifact?.commit?.slice(0, 12) || artifact?.sha256?.slice(0, 12) }
+}))
 const aiConnection = ref(null)
 const copiedHandoffId = ref('')
 function markInstructionsCopied() {
@@ -274,6 +348,9 @@ function markInstructionsCopied() {
 const taskNextAction = computed(() => {
   const view = taskWorkflow.value
   if (!view) return null
+  if (intakeForTask.value && !['awaiting_acceptance', 'accepted'].includes(intakeForTask.value.state)) {
+    return { label: '查看交付进展', run: () => navigate('intake') }
+  }
   if (!task.value.scopeHold) {
     if (view.boundaryIssue === 'leaf' || view.boundaryIssue === 'scope') return {
       label: taskFeatureOptions.value.length ? '确定这次只做什么' : '去功能地图拆分',
@@ -292,6 +369,12 @@ const taskNextAction = computed(() => {
   if (view.stage === 'draft' && !task.value.criteria.length) {
     return { label: '补完成标准', text: '写一项你能亲自检查的结果，就可以交给 AI。', run: confirmTask }
   }
+  if (view.stage === 'draft' && !taskBlocked.value) {
+    return { label: '确认要求并准备说明', run: () => createHandoff({ confirmDraft: true }) }
+  }
+  if (view.stage === 'owner_decision' && view.ownerDecision) {
+    return { label: '答复 AI', text: view.ownerDecision.question, run: () => answerOwnerDecision(view.ownerDecision) }
+  }
   if (exampleTask.value && view.stage === 'needs_changes') return {
     label: '重新模拟交付', text: '沿用示例要求，生成新一轮检查供你验收。',
     run: async () => {
@@ -303,7 +386,9 @@ const taskNextAction = computed(() => {
     return { label: '确认修改要求', run: correctTask }
   }
   if (view.stage === 'accepted') {
-    if (exampleTask.value) return { label: '创建自己的项目', run: createProject }
+    if (exampleTask.value) return data.value.demoMode
+      ? { label: '切换到自己的工作台', run: explainWorkspaceSwitch }
+      : { label: '创建自己的项目', run: createProject }
     const next = nextEligibleTask.value
     if (next) return { label: '打开下一项任务', text: next.title, run: () => navigate('projects', 'task', next.id) }
     return { label: '返回项目', run: () => navigate('projects', 'project', task.value.projectId) }
@@ -316,6 +401,9 @@ const taskNextAction = computed(() => {
   if (view.nextTarget !== 'handoff') return null
   if (canSimulate.value) return { label: '模拟 AI 交付', text: '本机模拟，无需连接 AI。', run: simulateExample }
   if (managedRun.value) return { label: '查看 Codex 运行', run: () => focusPanel('managed-codex') }
+  if (localConnection.value?.active) return {
+    label: '查看 AI 连接', run: () => focusPanel('local-ai-connection'),
+  }
   if (currentHandoff.value && (view.latestDirection || view.handoffRead)) {
     return { label: '带回 AI 的结果', run: () => submitDelivery(currentHandoff.value) }
   }
@@ -324,12 +412,7 @@ const taskNextAction = computed(() => {
     return { label: '重新启动 Codex', run: startManagedCodex }
   }
   if (currentHandoff.value && previousHandoffId && data.value.grants.some(grant => grant.handoffId === previousHandoffId && !grant.codexRunId)) {
-    const hasActiveGrant = data.value.grants.some(grant => grant.handoffId === currentHandoff.value.id &&
-      !grant.codexRunId && !grant.revokedAt && Date.parse(grant.expiresAt) > Date.now())
-    if (!hasActiveGrant) {
-      return { label: '生成新的 AI 授权', text: '旧授权已失效。', run: () => createGrant(currentHandoff.value) }
-    }
-    return { label: '查看交接授权', text: '用新授权连接外部 AI。', run: () => focusPanel('task-handoff') }
+    return { label: '重新连接 AI', text: '旧授权已失效。', run: () => focusPanel('local-ai-connection') }
   }
   if (!currentHandoff.value && !canStartManaged.value) {
     return { label: '准备任务说明', run: createHandoff }
@@ -359,6 +442,9 @@ function onHashChange() {
   memoryQuery.value = ''
   window.scrollTo({ top: 0 })
 }
+watch(diagnosisTaskScope, () => {
+  if (auth.value === 'ready') void loadState(true)
+})
 function navigate(page, kind, id, focus) {
   window.location.hash = [page, kind, id, focus].filter(Boolean).join('/')
 }
@@ -386,9 +472,10 @@ watch(() => [route.value.focus, project.value?.id], async ([focus, id]) => {
   focusPanel('project-planning')
 })
 watch(() => [route.value.focus, task.value?.id], async ([focus, id]) => {
-  if (focus !== 'handoff' || !id) return
+  if (!id || !(['handoff', 'diagnosis'].includes(focus) || /^(delivery|candidate|evidence|managed-run)-[a-f0-9-]+$/.test(focus))) return
   await nextTick()
-  focusPanel('task-connection')
+  if (focus === 'diagnosis') return focusDiagnosisPanel()
+  focusPanel(focus === 'handoff' ? 'task-connection' : focus)
 })
 function formatTime(value) {
   const date = new Date(value)
@@ -405,6 +492,20 @@ function candidateChecks(candidate) {
   if (taskWorkflow.value?.candidateId === candidate.id && taskWorkflow.value.checks?.length) return taskWorkflow.value.checks
   return candidate.gate?.checks || []
 }
+function isSupplementaryObservation(entry, delivery) {
+  const rule = taskHandoffs.value.find(handoff => handoff.id === delivery.handoffId)?.criterionRules?.find(item => item.criterion === entry.criterion)
+  return Boolean(rule && (entry.environment !== rule.environment || entry.source !== rule.source))
+}
+const assessmentEnvironment = computed(() => {
+  const view = taskWorkflow.value
+  if (!view?.candidateId || exampleTask.value) return []
+  const checks = view.checks?.filter(check => check.environment) ?? []
+  return [...new Set(checks.map(check => check.environment))].map(environment => {
+    const rows = checks.filter(check => check.environment === environment)
+    const passed = rows.filter(check => check.status === 'passed').length
+    return `${environmentLabels[environment] || environment} ${passed}/${rows.length} 项通过`
+  })
+})
 function checkRun(check) {
   return taskCodexRuns.value.find(run => run.id === check.runId && run.revision === task.value.revision)
 }
@@ -413,11 +514,12 @@ function checkEvidence(check, candidate) {
 }
 function needsCheckAttachment(check, candidate) {
   const evidence = checkEvidence(check, candidate)
-  return evidence && evidence.source !== managedEvidenceSource &&
+  return evidence && !systemEvidence(evidence.source) &&
     task.value.criterionRules?.some(rule => rule.criterion === check.criterion && rule.requiresAttachment) &&
     !data.value.attachments.some(file => file.evidenceId === evidence.id)
 }
 function checkActionLabel(check, candidate) {
+  if (data.value.intakeReadOnly) return checkEvidence(check, candidate) ? '查看证据记录' : ''
   const current = candidate && isCurrentCandidate(candidate)
   if (current && check.status === 'failed' && check.source === 'local_check' && isExampleFixture(candidate)) return '按这项退回'
   const run = checkRun(check)
@@ -440,6 +542,7 @@ function checkActionLabel(check, candidate) {
 function followCheckAction(check, candidate) {
   const actionLabel = checkActionLabel(check, candidate)
   if (!actionLabel) return
+  if (data.value.intakeReadOnly) return focusPanel(`evidence-${check.evidenceId}`)
   if (actionLabel === '按这项退回') return decideCandidate(candidate, 'return', check.reason)
   switch (check.nextAction) {
     case 'resume': resumeManagedCodex(checkRun(check)); break
@@ -494,15 +597,21 @@ function showNotice(message) {
   clearTimeout(noticeTimeout)
   noticeTimeout = setTimeout(() => { notice.value = '' }, 4400)
 }
-function mergeState(state) {
-  if (state && typeof state === 'object') data.value = { ...data.value, ...state }
+function mergeState(state, taskScope) {
+  if (state && typeof state === 'object') {
+    data.value = { ...data.value, ...state }
+    loadedDiagnosisTask.value = taskScope
+  }
 }
-async function api(path, body) {
-  const response = await fetch(path, {
+async function api(path, body, previousTag, diagnosisTask) {
+  const url = diagnosisTask === undefined ? path : `${path}?diagnosisTask=${encodeURIComponent(diagnosisTask)}`
+  const response = await fetch(url, {
     credentials: 'same-origin',
     cache: 'no-store',
+    ...(previousTag && { headers: { 'If-None-Match': previousTag } }),
     ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevHub-Request': '1' }, body: JSON.stringify(body) }),
   }).catch(() => { throw new Error(connectionError) })
+  if (previousTag && response.status === 304) return null
   const result = await response.json().catch(() => null)
   if (!response.ok) {
     const error = new Error(result?.message || result?.error?.message || (typeof result?.error === 'string' && result.error) || (response.status === 401 ? '请先登录工作区。' : `请求失败（${response.status}）。`))
@@ -510,18 +619,24 @@ async function api(path, body) {
     error.code = result?.code
     throw error
   }
-  return result
+  return path === '/api/state' ? { state: result, tag: response.headers.get('ETag') || '' } : result
 }
 async function loadState(quiet = false) {
   const request = ++stateRequest
+  const taskScope = diagnosisTaskScope.value
   try {
-    const state = await api('/api/state')
-    if (stateRequest !== request) return
-    mergeState(state)
+    const snapshot = await api('/api/state', undefined, quiet && stateTagTask === taskScope && diagnosisLoaded.value ? stateTag : '', taskScope)
+    if (stateRequest !== request || diagnosisTaskScope.value !== taskScope) return
+    workspaceTime.value = Date.now()
+    if (snapshot) {
+      mergeState(snapshot.state, taskScope)
+      stateTag = snapshot.tag
+      stateTagTask = taskScope
+    }
     auth.value = 'ready'
     if (!quiet || globalError.value === connectionError) globalError.value = ''
   } catch (error) {
-    if (stateRequest !== request) return
+    if (stateRequest !== request || diagnosisTaskScope.value !== taskScope) return
     if (error.status === 401) auth.value = 'locked'
     else {
       if (!quiet || !globalError.value) globalError.value = connectionError
@@ -543,9 +658,10 @@ async function login() {
   }
 }
 async function action(name, payload, okMessage) {
+  const taskScope = diagnosisTaskScope.value
   ++stateRequest
-  const response = await api(`/api/actions/${name}`, payload)
-  if (response?.state) mergeState(response.state)
+  const response = await api(`/api/actions/${name}`, payload, undefined, taskScope)
+  if (response?.state && diagnosisTaskScope.value === taskScope) mergeState(response.state, taskScope)
   else await loadState()
   if (okMessage) showNotice(okMessage)
   return response?.result ?? response
@@ -569,17 +685,20 @@ function openForm(title, fields, submit, options = {}) {
   form.value = { title, fields, submit, ...options }
 }
 function closeForm() {
+  const { submissionClosed, afterConflictedClose } = form.value ?? {}
   form.value = null
   formError.value = ''
-  lastTrigger?.isConnected && lastTrigger.focus()
+  if (submissionClosed && afterConflictedClose) afterConflictedClose()
+  else lastTrigger?.isConnected && lastTrigger.focus()
 }
-async function submitForm(values) {
-  if (busy.value) return
+async function submitForm(values, prepareHandoff = false) {
+  const submittedForm = form.value
+  if (busy.value || !submittedForm || submittedForm.submissionClosed) return
   busy.value = true
   formError.value = ''
   try {
-    const { submit, afterSubmit } = form.value
-    const result = await submit(values)
+    const { submit, afterSubmit } = submittedForm
+    const result = await submit(values, prepareHandoff)
     closeForm()
     if (afterSubmit) {
       await nextTick()
@@ -588,6 +707,10 @@ async function submitForm(values) {
   } catch (error) {
     formError.value = error.message
     if (error.status === 401) auth.value = 'locked'
+    if (error.status === 409 && submittedForm.refreshOnConflict) {
+      submittedForm.submissionClosed = true
+      void loadState(true)
+    }
   } finally {
     busy.value = false
   }
@@ -612,6 +735,52 @@ function createIdea() {
     const record = await action('idea.create', fields, '想法已保存')
     navigate('ideas', 'idea', record.id)
   })
+}
+function captureRequest() {
+  openForm('记下需求', [
+    words('request', '你想让 AI 做什么？', { rows: 4, placeholder: '例如：调课之后旧课还显示。先查本地，别部署。' }),
+  ], fields => action('onboarding.captureRequest', fields, '需求原话已保存'), { submitLabel: '保存原话' })
+}
+function routeRequest(request) {
+  if (!personalProjects.value.length) return createProject()
+  const suggested = deliveryDraftSuggestion(request.notes, data.value.projects, data.value.features)
+  const target = personalProjects.value.find(item => item.id === suggested.projectId)
+  if (target) return reviewRequestDraft(request, target, suggested)
+  chooseRequestProject(request)
+}
+function chooseRequestProject(request) {
+  openForm('先选一个项目', [
+    select('projectId', '这次先做哪个项目？', personalProjects.value.map(item => ({ value: item.id, label: item.name }))),
+  ], ({ projectId }) => projectId, {
+    description: request.notes, submitLabel: '继续整理',
+    afterSubmit: projectId => {
+      const target = personalProjects.value.find(item => item.id === projectId)
+      if (target) reviewRequestDraft(request, target)
+      else globalError.value = '项目状态已变化，请重新选择。'
+    },
+  })
+}
+function reviewRequestDraft(request, target, suggested = {}) {
+  const modular = target.structureMode === 'modular'
+  const features = data.value.features.filter(item => item.projectId === target.id && isAssignableFeature(item))
+  openForm('核对任务草稿', [
+    input('title', '这次先做哪一件事？', { value: suggested.title || '', placeholder: '写一个可单独交付的任务' }),
+    ...(features.length ? [select('featureId', '关联功能', features.map(item => ({ value: item.id, label: featureLabel(item) })),
+      { value: suggested.featureId || '', required: false, placeholder: '稍后选择' })] : []),
+    words('scope', '这次只改什么？', { value: suggested.scope || '', required: false, rows: 2, advanced: !modular && !suggested.scope }),
+    words('criteria', '什么算做完？', { value: suggested.criteria?.join('\n') || '', required: false, rows: 2, advanced: !suggested.criteria?.length, hint: '每行一项' }),
+  ], async ({ criteria, featureId, ...fields }) => {
+    const result = await action('onboarding.routeRequest', { id: request.id, expectedRevision: request.revision,
+      projectId: target.id, ...fields, featureId: featureId || null, criteria: lines(criteria) }, '任务草稿已创建')
+    navigate('projects', 'task', result.taskId)
+  }, {
+    description: `${target.name} · ${request.notes}`, submitLabel: '创建任务草稿', advancedLabel: '补充任务要求',
+    alternativeLabel: '换项目', alternative: () => chooseRequestProject(request),
+  })
+}
+function setRequestStatus(request, status) {
+  return quick('onboarding.setRequestStatus', { id: request.id, expectedRevision: request.revision, status },
+    { inbox: '已恢复到待归类', paused: '需求已暂存', archived: '需求已归档' }[status])
 }
 function updateIdea() {
   const record = idea.value
@@ -914,7 +1083,8 @@ function observeEngagement(type) {
 }
 
 function createProject() {
-  openForm('创建项目', [
+  const label = data.value.demoMode ? '创建练习项目' : '创建项目'
+  openForm(label, [
     input('name', '项目叫什么？', { placeholder: '例如：我的账单整理器' }),
     words('goal', '你想做成什么？', { placeholder: '例如：导入账单时，重复记录只算一笔。', hint: '项目目标会写进给 AI 的任务说明。', rows: 2 }),
     select('structureMode', '项目怎么推进？', [
@@ -927,7 +1097,13 @@ function createProject() {
     const record = await action('onboarding.createProject', fields, '项目已创建')
     if (fields.structureMode === 'modular') navigate('projects', 'project', record.projectId, '~map')
     else navigate('projects', record.taskId ? 'task' : 'project', record.taskId ?? record.projectId)
-  }, { submitLabel: '创建项目', advancedLabel: '同时添加第一项任务' })
+  }, { submitLabel: label, advancedLabel: '同时添加第一项任务' })
+}
+function explainWorkspaceSwitch() {
+  openForm('切换到自己的工作台', [], async () => navigate('overview'), {
+    description: '回到演示的启动窗口，按 Ctrl+C 结束演示。双击「启动工作台.cmd」，打开新窗口显示的地址并登录。练习项目保存在演示中。',
+    submitLabel: '知道了',
+  })
 }
 async function openExample() {
   const result = await quick('onboarding.openExample', {})
@@ -964,11 +1140,12 @@ function createTask(feature = null) {
     words('criteria', '怎么知道做完了？', { required: false, hint: '可以先保存草稿，交给 AI 前再补。', placeholder: '例如：导入同一文件两次，列表里仍只有一条记录。' }),
     words('description', '补充背景和限制', { required: false, advanced: true }),
     input('baselineRef', '代码基线 Git SHA', { required: false, advanced: true, hint: '完整的 commit SHA。QJH DevHub 只记录引用。' }),
-  ], async ({ featureId, ...fields }) => {
+  ], async ({ featureId, ...fields }, prepareHandoff) => {
     const record = await action('task.create', { projectId, featureId: modular ? featureId === 'none' ? null : featureId : feature?.id,
-      ...fields, criteria: lines(fields.criteria) }, '任务草稿已保存')
+      ...fields, criteria: lines(fields.criteria), ...(prepareHandoff && { prepareHandoff: true }) },
+    prepareHandoff ? '任务说明已准备好' : '任务草稿已保存')
     navigate('projects', 'task', record.id)
-  }, { description: feature ? `关联功能 · ${featureLabel(feature)}` : '', submitLabel: '保存任务' })
+  }, { description: feature ? `关联功能 · ${featureLabel(feature)}` : '', submitLabel: '保存任务', prepareHandoff: !modular && !shareableMemoryFor(projectId).length })
 }
 function enableModular() {
   const item = project.value
@@ -1037,21 +1214,33 @@ function correctTask() {
   const returning = record.status === 'needs_changes'
   const previousHandoff = currentHandoff.value
   const previousHandoffId = previousHandoff?.id
-  const previousDirection = previousHandoff?.correction?.direction || (returning ? '按退回意见修正，保留其他已确认要求。' : '')
+  const initialDirection = returning ? '按退回意见修正，保留其他已确认要求。' : ''
   const selectedCandidate = taskCandidates.value.find(item => item.id === record.currentCandidateId)
   const relevantReports = taskDeliveries.value.filter(item => item.handoffId === previousHandoffId).slice().reverse()
   const selectedReport = relevantReports.find(item => item.id === selectedCandidate?.deliveryId)
   const earlierReports = selectedReport ? [selectedReport, ...relevantReports.filter(item => item.id !== selectedReport.id)] : relevantReports
   const returnedReason = returning ? selectedCandidate?.decisions.at(-1)?.reason : ''
+  const previousConstraints = priorConstraints(previousHandoff?.correction)
+  const failures = new Set(failedReviewChecks(selectedCandidate).map(check => check.evidenceId).filter(Boolean))
+  const reviewFiles = returning ? data.value.attachments.filter(item => item.candidateId === selectedCandidate?.id && failures.has(item.evidenceId)) : []
   const fields = [
-    words('direction', '给接手 AI 的当前方向', { value: previousDirection, rows: 4, hint: '保留仍适用的决定，改掉过时要求。可以写下已确认的进展和卡点。',
+    ...(taskProject.value.structureMode === 'modular' ? [words('workScope', '这次只改什么？', { value: record.workScope, rows: 2,
+      hint: '这段范围也会发给 AI。新方向改变边界时，请在此更新。' })] : []),
+    words('direction', '给接手 AI 的当前方向', { value: initialDirection, rows: 4, hint: '填写这一轮要做的事。以往方向可在任务历史回查。',
       placeholder: '例如：按账单编号去重保留不变，只重做预览。已跑 CSV 导入，微信真机待核对。' }),
     words('criteria', '这轮怎么确认做完？', { value: record.criteria.join('\n'), hint: '修改与新方向冲突的标准，每行一项。' }),
     words('description', '任务背景和限制', { value: record.description, required: false, advanced: !record.description }),
     words('reason', returning ? '带给 AI 的退回意见' : '告诉 AI 调整的原因', { value: returnedReason, required: false, advanced: !returning }),
   ]
+  if (previousConstraints.length) {
+    fields.push(select('retainedConstraints', '继续沿用的上一轮要求', previousConstraints, { multiple: true, required: false, value: [] }))
+  }
+  if (reviewFiles.length) {
+    fields.push(select('reviewAttachmentIds', '分享这次失败的附件', reviewFiles.map(file => ({ value: file.id, label: file.filename })),
+      { multiple: true, required: false, value: [], hint: '只分享勾选的附件。读取权限限于本轮交接。' }))
+  }
   if (earlierReports.length) {
-    fields.push(select('progressDeliveryId', '上一轮回报', [
+    fields.push(select('progressDeliveryId', '随这次交接带上上一轮回报（可选）', [
       { value: 'omit', label: '不放入这次交接' },
       ...earlierReports.map(item => {
         const status = item.id === selectedReport?.id
@@ -1060,7 +1249,7 @@ function correctTask() {
         const artifactLabel = item.artifact?.label || item.artifact?.commit?.slice(0, 12)
         return { value: item.id, label: status + ' · ' + (artifactLabel || item.summary.slice(0, 70)) }
       }),
-    ], { value: 'omit', advanced: true }))
+    ], { value: 'omit' }))
   }
   if (shareableMemory.value.length) {
     fields.push(continuingMemory(previousHandoff))
@@ -1069,7 +1258,9 @@ function correctTask() {
     id: record.id, expectedRevision: record.revision, ...(previousHandoffId && { previousHandoffId }), ...values, criteria: lines(values.criteria),
     ...(progressDeliveryId && progressDeliveryId !== 'omit' && { progressDeliveryId }),
   }, '方向已更新，新交接已准备'), {
-    description: `调整将写入修订 ${record.revision + 1} 的新交接，旧授权失效。若外部 AI 仍在运行，请先在原客户端暂停。`,
+    description: [taskFeature.value && `当前功能：${featureLabel(taskFeature.value)}`,
+      returning && failures.size > 0 && '新交接会附上这次未通过的检查及你勾选的附件',
+      `保存后准备修订 ${record.revision + 1}，旧授权失效。若外部 AI 仍在运行，请先在原客户端暂停。`].filter(Boolean).join('。'),
     submitLabel: '确认方向并准备继续',
     afterSubmit: () => focusPanel('task-connection'),
   })
@@ -1082,6 +1273,74 @@ function focusPanel(id) {
   }
   panel?.focus({ preventScroll: true })
   panel?.scrollIntoView({ block: 'start' })
+}
+function focusDiagnosisPanel() {
+  focusPanel('task-diagnosis')
+  document.querySelector('#task-diagnosis > summary')?.focus({ preventScroll: true })
+}
+async function setTaskDiagnosis(enabled) {
+  if (!canSetTaskDiagnosis.value) return
+  const handoff = currentHandoff.value
+  const saved = await quick('task.diagnosis.set', {
+    taskId: handoff.taskId, handoffId: handoff.id, expectedRevision: handoff.revision,
+    expectedRoundId: diagnosisRound.value?.id ?? null, enabled,
+  }, enabled ? '已开启深度排查' : '已关闭深度排查')
+  if (saved && task.value?.id === handoff.taskId) {
+    await nextTick()
+    focusDiagnosisPanel()
+  }
+}
+function diagnosisEvidenceDetails(entry, round) {
+  if (!round || round.taskId !== task.value?.id || round.projectId !== task.value?.projectId) return {}
+  const sameTaskRevision = item => item.projectId === round.projectId && item.taskId === round.taskId && item.revision === round.revision
+  const sameHandoff = item => sameTaskRevision(item) && item.handoffId === round.handoffId
+  const deliveries = taskDeliveries.value.filter(sameHandoff)
+  if (entry.kind === 'delivery') {
+    const delivery = deliveries.find(item => item.id === entry.id)
+    if (!delivery) return {}
+    const selected = taskCandidates.value.find(item => item.id === taskWorkflow.value?.candidateId)
+    return { target: `delivery-${entry.id}`, version: deliveryLabel(delivery),
+      ...(selected && { relevance: selected.deliveryId === delivery.id ? 'current' : 'historical' }) }
+  }
+  if (entry.kind !== 'check') return {}
+
+  const evidence = data.value.evidence.find(item => item.id === entry.id)
+  const candidate = evidence && taskCandidates.value.find(item => item.id === evidence.candidateId && sameTaskRevision(item))
+  const delivery = candidate && deliveries.find(item => item.id === candidate.deliveryId)
+  if (delivery) return {
+    target: `evidence-${evidence.id}`, criterion: evidence.criterion, version: deliveryLabel(delivery),
+    environment: environmentLabels[evidence.environment] || evidence.environment,
+    supplement: isSupplementaryObservation(evidence, delivery),
+    attachmentCount: data.value.attachments.filter(file => file.evidenceId === evidence.id).length,
+  }
+  const run = taskCodexRuns.value.find(item => sameHandoff(item) && item.checkResults?.some(result => result.id === entry.id))
+  if (run) {
+    const check = taskWorkflow.value?.checks?.find(item => item.runId === run.id && item.receiptId === entry.id)
+    const { environment, attempt, commit } = run.checkResults.find(item => item.id === entry.id)
+    return { target: `managed-run-${run.id}`, criterion: check?.criterion || '受管复跑记录',
+      version: [`第 ${attempt} 次尝试`, commit && `提交 ${commit.slice(0, 12)}`].filter(Boolean).join(' · '),
+      environment: environmentLabels[environment] || environment, linkLabel: '查看运行记录' }
+  }
+  return {}
+}
+function jumpToDiagnosisEvidence(target) {
+  if (route.value.focus === target) focusPanel(target)
+  else navigate('projects', 'task', task.value.id, target)
+}
+function answerOwnerDecision(decision, fromDiagnosis = false) {
+  const { id: taskId, revision: expectedRevision } = task.value
+  openForm('回答 AI 的问题', [
+    words('answer', '你的决定', { maxlength: 1200, ...(decision.options?.length && { hint: `备选项：${decision.options.join('、')}` }) }),
+  ], ({ answer }) => action('direction.answer', { id: decision.id, expectedRevision, answer }, '已记录答复'), {
+    description: decision.question, submitLabel: '提交答复',
+    refreshOnConflict: true,
+    afterConflictedClose: () => {
+      if (task.value?.id !== taskId) return
+      if (fromDiagnosis) focusDiagnosisPanel()
+      else document.querySelector('.workflow .button.primary')?.focus()
+    },
+    ...(fromDiagnosis && { afterSubmit: () => { if (task.value?.id === taskId) focusDiagnosisPanel() } }),
+  })
 }
 function advanceTask() {
   const view = taskWorkflow.value
@@ -1171,7 +1430,7 @@ function chooseTaskFeature() {
   const options = [{ value: 'none', label: '解除关联' }, ...taskFeatureOptions.value.map(node => ({ value: node.id, label: featureLabel(node) }))]
   openForm('选择任务对应的功能', [select('featureId', '功能条目', options, { value: current.featureId || 'none' })], values =>
     action('task.setFeature', { id: current.id, featureId: values.featureId === 'none' ? null : values.featureId }, '已更新任务所属功能'),
-  { description: currentHandoff.value ? '已有任务说明保留原功能。要让 AI 使用新关联，可在「交接文件与 MCP 授权」中生成新交接包。' : '' })
+  { description: currentHandoff.value ? '已有任务说明保留原功能。要让 AI 使用新关联，可在「交接文件与授权」中生成新交接包。' : '' })
 }
 function changeCriterionRule() {
   const record = task.value
@@ -1208,8 +1467,9 @@ function download(filename, content) {
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 5000)
 }
-async function createHandoff() {
+async function createHandoff({ confirmDraft = false } = {}) {
   const id = task.value.id
+  const payload = { taskId: id, ...(confirmDraft && { confirmDraftRevision: task.value.revision }) }
   const prepared = async () => {
     await nextTick()
     focusPanel('task-connection')
@@ -1217,11 +1477,10 @@ async function createHandoff() {
   if (shareableMemory.value.length) {
     openForm('预览交接附带资料', [select('selectedMemoryIds', '手动选择相关项目资料', shareableMemory.value.map(item => ({ value: item.id, label: item.title })),
       { multiple: true, value: [], required: false, hint: '默认不选择。选入的资料正文和来源将进入交接包。' })], async fields => {
-      await action('handoff.create', { taskId: id, selectedMemoryIds: fields.selectedMemoryIds }, '任务说明已准备好')
-      await prepared()
-    }, { submitLabel: '准备任务说明' })
+      await action('handoff.create', { ...payload, selectedMemoryIds: fields.selectedMemoryIds }, '任务说明已准备好')
+    }, { submitLabel: confirmDraft ? '确认要求并准备说明' : '准备任务说明', afterSubmit: prepared })
   } else {
-    const record = await quick('handoff.create', { taskId: id }, '任务说明已准备好')
+    const record = await quick('handoff.create', payload, '任务说明已准备好')
     if (record) await prepared()
   }
 }
@@ -1233,10 +1492,16 @@ async function receiveReport(report) {
 function focusReceivedDelivery(result) {
   focusPanel(result.candidateId ? `candidate-${result.candidateId}` : `delivery-${result.id}`)
 }
-function registerResultFile(handoff) {
+function registerResultFile(handoff, priorReport, reportText = '', selectedFile) {
   openForm('登记成品文件', [
-    input('file', '选择成品文件', { type: 'result-file', hint: '最多 50 MiB。文件内容留在本机，工作台只记录文件名和用于识别这份文件的摘要。' }),
-  ], async ({ file }) => receiveReport(await localFileDelivery(handoff, file)), {
+    input('file', '选择成品文件', { type: 'result-file', value: selectedFile, hint: '最多 50 MiB。文件内容留在本机，工作台只记录文件名和用于识别这份文件的摘要。' }),
+  ], async ({ file }) => {
+    const result = await receiveReport(await localFileDelivery(handoff, file))
+    matchedFileIds.add(result.id)
+    return result
+  }, {
+    alternativeLabel: '导入 AI 交付报告',
+    alternative: ({ file }) => submitDelivery(handoff, priorReport, reportText, file),
     submitLabel: '保存并核对结果', afterSubmit: focusReceivedDelivery,
   })
 }
@@ -1250,9 +1515,9 @@ function checkResultFile(delivery) {
     showNotice('文件内容与登记版本一致。接下来请按完成标准核对。')
   }, { submitLabel: '核对文件版本' })
 }
-function submitDelivery(handoff, priorReport = null) {
+function submitDelivery(handoff, priorReport = null, reportText = '', selectedFile) {
   openForm(priorReport ? '补交产物报告' : '带回 AI 的结果', [
-    input('report', 'AI 返回的报告', { type: 'file', clipboard: true, placeholder: '粘贴 AI 回复，或选择报告文件。' }),
+    input('report', '导入 AI 交付报告', { type: 'file', clipboard: true, value: reportText, placeholder: '粘贴 AI 按任务说明返回的交付报告。' }),
   ], async fields => {
     const report = parseManualDelivery(fields.report)
     if (report?.handoffId !== handoff.id) throw new Error('这份报告属于另一份任务说明。请打开当前任务说明并让 AI 按这一版回传。')
@@ -1267,27 +1532,34 @@ function submitDelivery(handoff, priorReport = null) {
     }
   }, {
     description: priorReport ? '把补交说明发给 AI，拿到带提交号或构建摘要的报告后贴回来。' : '',
-    copyText: manualHandoffInstructions(handoff, priorReport?.id),
+    copyText: manualReportInstructions(handoff, priorReport?.id),
     copyLabel: priorReport ? '复制补交说明' : '让 AI 按格式重发',
     copyOnError: !priorReport,
-    alternativeLabel: '我有成品文件',
-    alternative: () => registerResultFile(handoff),
+    alternativeLabel: '添加成品文件',
+    alternative: ({ report }) => registerResultFile(handoff, priorReport, report, selectedFile),
     afterSubmit: focusReceivedDelivery,
     submitLabel: '保存并查看结果',
   })
 }
-async function createGrant(handoff) {
+async function createGrant(handoff, mode) {
   await quick('grant.create', { handoffId: handoff.id }).then(record => {
     if (!record) return
-    const instruction = [
+    const port = location.port || '4180'
+    const command = mode === 'command'
+    const instruction = command ? localHandoffInstructions(handoff, port, record.id) : [
       `先从 QJH DevHub 读取交接 get_handoff(projectId=${handoff.projectId}, handoffId=${handoff.id})，以读取结果和当前任务修订 ${handoff.revision} 为准。`,
-      `工作顺序\n${handoffWorkOrder}\n做法使用 report_direction 回报，交付使用 submit_delivery 回传，均使用本次读取的交接标识。`,
+      `工作顺序\n${handoffWorkOrder}\n做法使用 report_direction 回报，交付使用 submit_delivery 回传，均使用本次读取的交接标识。需要负责人决定时，请填写 report_direction 的 decision.question，必要时填写 decision.options，再用 get_owner_decisions 查看答复。`,
     ].join('\n\n')
-    openForm('连接支持 MCP 的 AI', [
-      words('token', '短期授权码', { value: record.token, rows: 2 }),
-      words('instruction', '连接后发给 AI 的任务指令', { value: instruction, rows: 3 }),
+    openForm(command ? '用本机命令交接' : '用 MCP 交接', [
+      words('token', '短期授权码', { value: record.token, rows: 2, readonly: true,
+        hint: `仅显示这一次，${formatTime(record.expiresAt)} 到期。请勿粘贴到聊天。` }),
     ], async () => {}, {
-      description: `本机 stdio 用 node 启动安装目录的 src/mcp.mjs。把授权码填入客户端进程的 DEVHUB_MCP_TOKEN，DEVHUB_PORT 填 ${location.port || '4180'}。聊天里只发任务指令。`,
+      description: command ?
+        `将授权码放入启动 AI 的本机环境变量 DEVHUB_MCP_TOKEN，DEVHUB_PORT 填 ${port}，再把任务指令发给 AI。` :
+        `用 node 启动安装目录的 src/mcp.mjs，将授权码填入客户端的 DEVHUB_MCP_TOKEN，DEVHUB_PORT 填 ${port}，再把任务指令发给 AI。`,
+      copyText: instruction,
+      copyLabel: '复制给 AI 的任务指令',
+      copySuccess: '任务指令已复制。',
       submitLabel: '完成',
     })
   })
@@ -1302,26 +1574,33 @@ function isExampleFixture(candidate) {
 function addEvidence(candidate, criterion) {
   const eligible = manualEvidenceCriteria.value
   if (!eligible.length || (criterion && !eligible.includes(criterion))) return
+  if (!criterion && eligible.length > 1) {
+    return openForm('选择要核对的一项', [select('criterion', '验收条件', eligible)], ({ criterion }) => criterion, {
+      submitLabel: '记录这一项', afterSubmit: selected => addEvidence(candidate, selected),
+    })
+  }
+  criterion ??= eligible[0]
   const environment = task.value.criterionRules?.find(item => item.criterion === criterion)?.environment
   const failed = candidateChecks(candidate).some(check => check.criterion === criterion && check.status === 'failed')
   const delivery = taskDeliveries.value.find(item => item.id === candidate.deliveryId)
   const needsLocalFile = delivery?.artifact?.kind === 'build_digest' && !matchedFileIds.has(delivery.id) &&
-    (delivery.reportId.startsWith('file-') || !task.value.criterionRules?.some(rule => rule.criterion === criterion && rule.environment !== 'desktop-review'))
+    ((typeof delivery.reportId === 'string' && delivery.reportId.startsWith('file-')) || !environment || environment === 'desktop-review')
   openForm('记录亲手核对结果', [
-    select('criterion', '验收条件', eligible, { value: criterion || (eligible.length === 1 ? eligible[0] : '') }),
     select('result', '实际结果', [{ value: 'pass', label: '我检查后确认符合要求' }, { value: 'fail', label: '我检查后发现问题' }]),
     ...(needsLocalFile ? [input('file', '选择刚核对过的文件', { type: 'result-file', hint: '请选择与本次交付对应的文件。还没拿到成品时，请等拿到后再记录。' })] : []),
-    input('environment', '在哪里检查的？', { value: environment || 'desktop-review', advanced: !environment }),
+    input('environment', '在哪里检查的？', { value: environment ? '' : 'desktop-review', advanced: !environment,
+      hint: environment && `要求的环境：${environment}。请填写你实际检查的环境。` }),
     words('notes', '你实际看到了什么？', { placeholder: '写下怎么检查、看到什么，也可以填对应记录的位置。' }),
   ], async ({ file, ...fields }) => {
     if (needsLocalFile && (await localFileArtifact(file)).sha256 !== delivery.artifact.sha256) {
       throw new Error('所选文件与这次交付的版本不同，请选择刚核对过的正确版本。')
     }
-    const result = await action('evidence.add', { candidateId: candidate.id, ...fields }, '证据已记录')
+    const result = await action('evidence.add', { candidateId: candidate.id, ...fields, criterion })
+    showNotice(result.observationOnly ? '已记为补充观察，仍需核对要求的环境。' : '证据已记录')
     if (needsLocalFile) matchedFileIds.add(delivery.id)
     return result
   }, {
-    description: failed ? '这项上次未通过。请重新操作，记录这次实际看到的结果。' : '先用这次交付的版本完成检查，再记录看到的结果。',
+    description: `${criterion} · ${failed ? '这项上次未通过。请重新操作，记录这次实际看到的结果。' : '先用这次交付的版本完成检查，再记录看到的结果。'}`,
   })
 }
 function verifyEvidence(candidate) {
@@ -1337,20 +1616,30 @@ function uploadEvidenceAttachment(entry) {
       reader.onerror = () => reject(new Error('未能读取本机文件。'))
       reader.readAsDataURL(file)
     })
-    const result = await api(`/api/evidence/${entry.id}/attachments`, { filename: file.name, contentType, base64 })
-    mergeState(result.state)
+    const taskScope = diagnosisTaskScope.value
+    ++stateRequest
+    const result = await api(`/api/evidence/${entry.id}/attachments`, { filename: file.name, contentType, base64 }, undefined, taskScope)
+    if (diagnosisTaskScope.value === taskScope) mergeState(result.state, taskScope)
+    else await loadState()
     showNotice('证据附件已保存')
   })
 }
 function decideCandidate(candidate, decision, reason = '') {
-  openForm(decision === 'accept' ? '确认验收通过' : '退回修改', [
-    words('reason', decision === 'accept' ? '你核对了什么？' : '哪些地方需要修改？', {
-      value: reason,
-      placeholder: exampleTask.value && decision === 'accept' ? '从两项检查里选一项，写下你看到的实际结果。' : undefined,
-      rows: 2,
-    }),
-  ], fields => action('candidate.decide', { id: candidate.id, decision, expectedGateDigest: candidate.gate?.digest, ...fields }, decision === 'accept' ? '候选已验收' : '候选已退回'), {
-    submitLabel: decision === 'accept' ? '确认通过' : '退回修改',
+  const accept = decision === 'accept'
+  const checks = candidateChecks(candidate)
+  const delivery = taskDeliveries.value.find(item => item.id === candidate.deliveryId)
+  const artifact = delivery?.artifact
+  const version = artifact?.kind === 'build_digest' ? `${artifact.label} · ${artifact.sha256.slice(0, 8)}`
+    : artifact?.commit?.slice(0, 12) || artifact?.path || candidate.label
+  const hasAlternate = taskDeliveries.value.some(isUnselectedReport)
+  openForm(accept ? '确认验收通过' : '退回修改', [
+    words('reason', accept ? '补充说明（可选）' : '哪些地方需要修改？', { value: reason, rows: 2, required: !accept }),
+  ], ({ reason }) => action('candidate.decide', {
+    id: candidate.id, decision, expectedGateDigest: candidate.gate?.digest,
+    reason: reason.trim() || `已核对所选交付及其 ${checks.length} 项检查结果。`,
+  }, accept ? '验收已通过' : '候选已退回'), {
+    ...(accept && { description: `本次接受：${version}${hasAlternate ? '。其他回报不在本次验收内。' : ''}`, reviewItems: checks }),
+    submitLabel: accept ? '确认通过' : '退回修改',
   })
 }
 function recordRelease(candidate) {
@@ -1359,19 +1648,22 @@ function recordRelease(candidate) {
     input('environment', '实际目标环境'),
     select('outcome', '观察类型', releaseKinds, { value: 'observed' }),
     input('observedAt', '实际观察时间', { type: 'datetime-local', step: 1, required: !candidate }),
-    input('sourceRef', '凭据或来源说明', { required: !candidate }),
+    input('sourceRef', '凭据或来源说明', { required: !candidate, hint: candidate && '记录发布或回滚时必填。' }),
     input('runningVersion', '实际运行版本（如已核实）', { required: false, placeholder: '例如：0.6.0 或产物摘要' }),
-    words('notes', candidate ? '实际观察及来源' : '观察事实'),
+    words('notes', '观察事实'),
   ], fields => action('release.observe', { projectId, ...(candidate && { candidateId: candidate.id }), ...fields, observedAt: fields.observedAt ? new Date(fields.observedAt).toISOString() : undefined }, '发布观察已添加'), {
     description: candidate ? '仅保存观察事实。' : '根据当时的凭据补录，候选版本标为未知。',
   })
 }
 function createRun() {
   const options = [{ value: 'fixture', label: '合成演示 · 固定响应' }]
+  if (data.value.syntheticRework) options.unshift({ value: 'fixture_rework', label: '合成试点 · 自动退修一次' })
   if (data.value.modelEnabled) options.push({ value: 'ollama', label: 'Ollama · 本机预装模型' })
   openForm('预览双角色运行', [select('mode', '执行方式', options, { value: options[0].value })],
     fields => action('run.create', { taskId: task.value.id, ...fields }, '运行待批准'), {
-      description: '实现方案和审查串行运行，结果始终等待人工验收。',
+    description: data.value.syntheticRework
+      ? '固定规则复查第一份产物，失败后可自动退修一次。最终由你验收。'
+      : '实现方案和审查串行运行，结果始终等待人工验收。',
       submitLabel: '生成运行预览',
     })
 }
@@ -1387,7 +1679,7 @@ onMounted(() => {
   loadState()
   poll = setInterval(async () => {
     if (auth.value !== 'ready' || busy.value || pollActive || document.visibilityState !== 'visible') return
-    if (!project.value && !task.value && !(selectedPage.value.id === 'overview' && data.value.tasks.length) &&
+    if (!project.value && !task.value && selectedPage.value.id !== 'overview' &&
         ![...data.value.runs, ...data.value.codexRuns].some(item => ['queued', 'running', 'cancelling'].includes(item.status))) return
     pollActive = true
     try {
@@ -1466,12 +1758,48 @@ onUnmounted(() => {
 
       <main class="main-content">
         <div v-if="globalError" class="error-banner dismissible" role="alert"><span>{{ globalError }}</span><button class="icon-button" type="button" aria-label="关闭错误提示" @click="globalError = ''"><Icon name="close" :size="15" /></button></div>
+        <aside v-if="data.demoMode" class="demo-mode" aria-label="演示模式"><strong>演示模式</strong><span>练习记录保存在这里。</span><button class="text-button" type="button" @click="explainWorkspaceSwitch">怎么打开自己的工作台</button></aside>
 
-        <HomeOverview v-if="selectedPage.id === 'overview'" :projects="personalProjects" :archived-count="archivedProjects.length" :project-entries="projectEntries" :task-entries="workspaceTasks"
-          :busy="busy" :has-sample="Boolean(exampleProject)" @create-project="createProject" @open-example="openExample" />
+        <HomeOverview v-if="selectedPage.id === 'overview'" :projects="personalProjects" :archived-count="archivedProjects.length" :project-entries="projectEntries" :task-entries="workspaceTasks" :format-time="formatTime"
+          :busy="busy" :has-sample="Boolean(exampleProject)" :demo-mode="data.demoMode" :intake-enabled="data.intakeEnabled"
+          @create-project="createProject" @open-example="openExample" @capture-request="data.intakeEnabled ? navigate('intake') : captureRequest()">
+          <template v-if="pendingRequests.length || heldRequests.length" #request-queue>
+            <section class="panel" aria-labelledby="request-queue-title">
+              <header class="panel-header"><h2 id="request-queue-title">{{ pendingRequests.length ? '待归类需求' : '已收起的需求' }}</h2></header>
+              <div v-for="request in pendingRequests.slice(0, 3)" :key="request.id" class="queue-row project-focus-row">
+                <a class="text-button row-label" :href="'#ideas/idea/' + request.id"><b>{{ request.title }}</b></a>
+                <button class="button secondary button-small" type="button" :disabled="busy" @click="routeRequest(request)">{{ personalProjects.length ? '整理成草稿' : '先创建项目' }}</button>
+              </div>
+              <details v-if="pendingRequests.length > 3" class="detail-record">
+                <summary>更多需求（{{ pendingRequests.length - 3 }}）</summary>
+                <a v-for="request in pendingRequests.slice(3)" :key="request.id" class="queue-row" :href="'#ideas/idea/' + request.id">{{ request.title }}</a>
+              </details>
+              <details v-if="heldRequests.length" class="detail-record">
+                <summary>暂存与归档（{{ heldRequests.length }}）</summary>
+                <a v-for="request in heldRequests" :key="request.id" class="queue-row" :href="'#ideas/idea/' + request.id">{{ request.title }} · {{ request.status === 'paused' ? '暂存' : '已归档' }}</a>
+              </details>
+            </section>
+          </template>
+        </HomeOverview>
+
+        <DeliveryPilot v-else-if="selectedPage.id === 'intake'" :request="api" @updated="loadState()" @auth-expired="auth = 'locked'" />
 
         <template v-else-if="selectedPage.id === 'ideas'">
-          <template v-if="route.kind === 'idea' && idea">
+          <template v-if="route.kind === 'idea' && idea?.deliveryRequest">
+            <header class="page-heading">
+              <div><h1>需求原话</h1><p class="preserved-request">{{ idea.notes }}</p></div>
+              <a v-if="idea.routedTaskId" class="button primary" :href="'#projects/task/' + idea.routedTaskId">打开关联任务</a>
+              <div v-else class="button-row">
+                <template v-if="idea.status === 'inbox'">
+                  <button class="button primary" type="button" :disabled="busy" @click="routeRequest(idea)">{{ personalProjects.length ? '整理成草稿' : '先创建项目' }}</button>
+                  <button class="button secondary" type="button" :disabled="busy" @click="setRequestStatus(idea, 'paused')">暂存</button>
+                </template>
+                <button v-else class="button primary" type="button" :disabled="busy" @click="setRequestStatus(idea, 'inbox')">恢复到待归类</button>
+                <button v-if="idea.status !== 'archived'" class="text-button" type="button" :disabled="busy" @click="setRequestStatus(idea, 'archived')">归档</button>
+              </div>
+            </header>
+          </template>
+          <template v-else-if="route.kind === 'idea' && idea">
             <header class="page-heading">
               <div><h1>{{ idea.title }}</h1><p v-if="idea.notes">{{ idea.notes }}</p></div>
               <div class="button-row">
@@ -1559,8 +1887,8 @@ onUnmounted(() => {
           <template v-else>
             <header class="page-heading"><h1>想法与实验</h1><button type="button" class="button primary" @click="createIdea"><Icon name="plus" :size="18" />新建想法</button></header>
             <section class="panel" aria-label="想法列表">
-              <div v-if="!data.ideas.length" class="empty">还没有想法。</div>
-              <a v-for="item in data.ideas" :key="item.id" class="queue-row" :href="'#ideas/idea/' + item.id">
+              <div v-if="!discoveryIdeas.length" class="empty">还没有想法。</div>
+              <a v-for="item in discoveryIdeas" :key="item.id" class="queue-row" :href="'#ideas/idea/' + item.id">
                 <span class="tone-icon lavender"><Icon name="idea" :size="17" /></span>
                 <span class="row-label"><b>{{ item.title }}</b><small>{{ item.nextAction || item.notes || ideaGoals.find(option => option.value === item.goal)?.label }}</small></span>
                 <span class="badge" :class="'badge-' + (statusColors[item.status] || 'neutral')">{{ statusNames[item.status] }}</span><Icon name="chevron" :size="16" class="row-arrow" />
@@ -1703,6 +2031,7 @@ onUnmounted(() => {
                 <h1>{{ task.title }}</h1>
                 <p v-if="task.description">{{ task.description }}</p>
                 <p v-if="task.workScope"><strong>这次只改</strong> {{ task.workScope }}</p>
+                <p v-if="assessmentEnvironment.length">{{ assessmentEnvironment.join(' · ') }}</p>
                 <a v-if="taskFeature" class="text-button gutter-top" :href="`#projects/project/${task.projectId}/${taskFeature.id}`">
                   功能地图 · {{ taskFeature.name }} <Icon name="arrow" :size="15" />
                 </a>
@@ -1719,32 +2048,40 @@ onUnmounted(() => {
             <fieldset :key="task.id" class="task-content" :disabled="taskInactive">
             <WorkflowPanel v-if="taskWorkflow && !taskInactive" :view="taskWorkflow" :managed-run="managedRun" :history="directionHistory" :format-time="formatTime" :busy="busy" :example="exampleTask"
               :awaiting-verification="workflowDeliveryPending(taskWorkflow)"
-              :can-correct="canCorrect && Boolean(currentHandoff) && !exampleTask && taskWorkflow.stage !== 'accepted'"
+              :can-correct="canCorrect && Boolean(currentHandoff) && !exampleTask && !intakeTask && !['accepted', 'needs_changes'].includes(taskWorkflow.stage)"
               :action-label="taskNextAction?.label" :action-text="taskNextAction?.text" :steps="journeySteps" :step-index="journeyStep"
               @advance="advanceTask" @correct="correctTask">
               <template #secondary-action>
-                <button v-if="taskNextAction?.label === '带回 AI 的结果'" class="text-button" type="button" :disabled="busy" @click="focusPanel('task-connection')">打开任务说明</button>
+                <button v-if="taskWorkflow.stage === 'draft' && taskNextAction?.label === '确认要求并准备说明'" class="text-button" type="button" :disabled="busy" @click="confirmTask">编辑要求</button>
+                <button v-else-if="taskNextAction?.label === '带回 AI 的结果' && handoffInstructions" class="text-button" type="button" :disabled="busy" @click="focusPanel('task-connection'); aiConnection?.copyInstructions()">复制当前交接</button>
                 <button v-else-if="taskNextAction?.label === '把说明复制给 AI'" class="text-button" type="button" :disabled="busy" @click="submitDelivery(currentHandoff)">带回 AI 的结果</button>
+                <a v-if="diagnosisRound && !intakeTask && !taskProject?.onboardingExample" class="text-button" :href="`#projects/task/${task.id}/diagnosis`" @click="route.focus === 'diagnosis' && focusDiagnosisPanel()">查看排查</a>
               </template>
               <template v-if="checksBeforeCandidate.length" #checks>
                 <TaskChecks :checks="checksBeforeCandidate" :source-labels="evidenceSourceLabels" :action-label="checkActionLabel" :busy="busy" @act="followCheckAction" />
               </template>
             </WorkflowPanel>
-            <section v-if="taskWorkflow?.dependsOn?.length" id="task-dependencies" tabindex="-1" class="panel detail-record space-top" aria-label="任务前置条件">
+            <section v-if="taskPrerequisites.length" id="task-dependencies" tabindex="-1" class="panel detail-record space-top" aria-label="任务前置条件">
               <div class="record-title"><h2>前置条件</h2><a class="text-button" :href="`#projects/project/${task.projectId}/planning`">查看项目推进计划</a></div>
-              <div v-for="id in taskWorkflow.dependsOn" :key="id" class="subline"><a class="text-button" :href="`#projects/task/${id}`">{{ data.tasks.find(item => item.id === id)?.title || '前置任务' }}</a><span class="badge" :class="taskWorkflow.unmetDependencyIds?.includes(id) ? 'badge-amber' : 'badge-green'">{{ taskWorkflow.unmetDependencyIds?.includes(id) ? '待验收' : '已验收' }}</span></div>
+              <div v-for="entry in taskPrerequisites" :key="entry.id" class="subline">
+                <a class="text-button" :href="`#projects/task/${entry.id}`">{{ entry.title }}</a>
+                <span class="badge" :class="entry.ready ? 'badge-green' : 'badge-amber'">{{ entry.ready ? '已验收' : '待验收' }}</span>
+                <a v-if="entry.candidateId" class="text-button" :href="`#projects/task/${entry.id}/candidate-${entry.candidateId}`"
+                  :aria-label="'查看' + entry.title + '的验收证据'">查看证据 <code v-if="entry.version">{{ entry.version }}</code></a>
+              </div>
             </section>
             <div class="space-top">
               <section v-if="remainingCriteria.length" class="panel">
                   <header class="panel-header"><h2><Icon name="check" :size="18" />什么算完成</h2></header>
                   <ol class="criteria-list in-panel"><li v-for="criterion in remainingCriteria" :key="criterion">{{ criterion }}</li></ol>
               </section>
-              <details v-if="!exampleTask && !['inbox', 'accepted', 'needs_changes'].includes(task.status)" id="task-connection" tabindex="-1" class="progressive-panel space-top">
+              <details v-if="!exampleTask && !intakeTask && !['inbox', 'accepted', 'needs_changes'].includes(task.status)" id="task-connection" tabindex="-1" class="progressive-panel space-top">
                 <summary><Icon name="run" :size="17" /><strong>交给 AI 与导入结果</strong></summary>
                 <div class="progressive-body">
-                  <AiConnectionHelp ref="aiConnection" :manual-available="!currentHandoff && !taskBlocked" :instructions="handoffInstructions"
+                  <AiConnectionHelp ref="aiConnection" :manual-available="!currentHandoff && !taskBlocked" :instructions="handoffInstructions" :local-connection="localConnection"
                     :managed-configured="data.codexEnabled" :managed-available="canStartManaged" :busy="busy"
-                    @manual="createHandoff" @start="startManagedCodex" @submit="submitDelivery(currentHandoff)" @copied="markInstructionsCopied" />
+                    @manual="createHandoff" @start="startManagedCodex" @submit="submitDelivery(currentHandoff)" @copied="markInstructionsCopied"
+                    @connect="mode => createGrant(currentHandoff, mode)" @receipt="id => focusPanel('delivery-' + id)" />
                 </div>
               </details>
               <details v-if="taskDeliveries.length" class="progressive-panel space-top" :open="journeyStep === 2">
@@ -1759,8 +2096,8 @@ onUnmounted(() => {
                     </div>
                     <div v-else-if="delivery.artifact?.kind === 'build_digest'" class="gutter-top">
                       <p>要检查的文件 · {{ delivery.artifact.label }} <code>{{ delivery.artifact.sha256.slice(0, 8) }}</code></p>
-                      <p>从本机或交付对话取出这份文件，打开后按完成标准核对。</p>
-                      <button class="text-button" type="button" :disabled="busy" @click="checkResultFile(delivery)">核对手中的文件</button>
+                      <p>打开这份成品，按完成标准检查。手里有同名文件时，可以先比对内容。</p>
+                      <button class="text-button" type="button" :disabled="busy" @click="checkResultFile(delivery)">比对手中的文件</button>
                     </div>
                     <details v-if="delivery.artifact"><summary>查看版本信息</summary><pre>{{ JSON.stringify(delivery.artifact, null, 2) }}</pre></details>
                     <p v-if="managedVerificationPending(delivery)" class="muted gutter-top">托管交付已收到。复核提交与测试后，QJH DevHub 才会登记候选。</p>
@@ -1776,7 +2113,12 @@ onUnmounted(() => {
                         <span class="badge" :class="'badge-' + (statusColors[candidateStatus(candidate)] || 'neutral')">{{ candidateStatus(candidate) === 'ready' ? '可验收' : statusNames[candidateStatus(candidate)] || candidate.status }}</span>
                       </div>
                       <TaskChecks v-if="candidateChecks(candidate).length" :checks="candidateChecks(candidate)" :source-labels="evidenceSourceLabels"
+                        :environment-labels="environmentLabels" :compact-evidence="intakeTask"
+                        :return-failed="!data.intakeReadOnly && isCurrentCandidate(candidate) && candidate.status === 'pending'"
+                        @return-failed="check => decideCandidate(candidate, 'return', check.reason)"
                         :action-label="check => checkActionLabel(check, candidate)" :show-result="isExampleFixture(candidate)" :busy="busy" @act="check => followCheckAction(check, candidate)" />
+                      <TaskChecks v-else-if="candidate.gate?.checks?.length" :checks="candidate.gate.checks" :source-labels="evidenceSourceLabels"
+                        :environment-labels="environmentLabels" :compact-evidence="intakeTask" :action-label="() => ''" show-result historical />
                       <template v-else>
                         <div v-if="candidate.gate?.missing?.length" class="subline"><span class="muted">缺少通过证据</span><span>{{ candidate.gate.missing.join('、') }}</span></div>
                         <div v-if="candidate.gate?.blocked?.length" class="subline"><span class="muted">阻断项</span><span>{{ candidate.gate.blocked.join('、') }}</span></div>
@@ -1784,27 +2126,29 @@ onUnmounted(() => {
                       <details v-if="data.evidence.some(item => item.candidateId === candidate.id)" class="gutter-top">
                         <summary>证据记录与附件</summary>
                         <div v-for="item in data.evidence.filter(entry => entry.candidateId === candidate.id)" :id="`evidence-${item.id}`" :key="item.id" class="subline" tabindex="-1">
-                          <span class="badge" :class="'badge-' + (statusColors[item.result] || 'neutral')">{{ statusNames[item.result] }}</span><span>{{ item.criterion }}<small>来源 {{ evidenceSourceLabels[item.source] || '待补' }} · 环境 {{ item.environment || '待补' }}</small><small v-if="item.notes">{{ item.notes }}</small></span>
-                          <div class="button-row"><a v-for="file in data.attachments.filter(entry => entry.evidenceId === item.id)" :key="file.id" class="text-button" :href="'/api/attachments/' + file.id">{{ file.filename }}</a><button v-if="isCurrentCandidate(candidate) && item.source !== managedEvidenceSource" class="text-button" type="button" @click="uploadEvidenceAttachment(item)">附证据文件</button></div>
+                          <span v-if="isSupplementaryObservation(item, delivery)" class="badge badge-neutral">补充观察</span>
+                          <span v-else class="badge" :class="'badge-' + (statusColors[item.result] || 'neutral')">{{ statusNames[item.result] }}</span>
+                          <span>{{ item.criterion }}<small>来源 {{ evidenceSourceLabels[item.source] || '待补' }} · 实际环境 {{ environmentLabels[item.environment] || item.environment || '待补' }}<template v-if="isSupplementaryObservation(item, delivery)"> · 当时结果 {{ statusNames[item.result] }}</template></small><small v-if="item.notes && item.source !== intakeEvidenceSource">{{ item.notes }}</small></span>
+                          <div class="button-row"><a v-for="file in data.attachments.filter(entry => entry.evidenceId === item.id)" :key="file.id" class="text-button" :href="'/api/attachments/' + file.id">{{ file.filename }}</a><button v-if="!data.intakeReadOnly && isCurrentCandidate(candidate) && !systemEvidence(item.source)" class="text-button" type="button" @click="uploadEvidenceAttachment(item)">附证据文件</button></div>
                         </div>
                       </details>
                       <div v-for="decision in candidate.decisions" :key="decision.id" class="subline"><span class="badge" :class="decision.decision === 'accept' ? 'badge-green' : 'badge-red'">{{ decision.decision === 'accept' ? '人工接受' : '人工退回' }}</span><span>{{ decision.reason }}</span></div>
-                      <div v-for="release in data.releases.filter(entry => entry.candidateId === candidate.id)" :key="release.id" class="subline"><span class="badge badge-blue">{{ releaseLabel(release.outcome) }}</span><span>{{ release.environment }} · {{ release.notes }}<small v-if="release.sourceRef">{{ release.sourceRef }}</small></span><time>{{ formatTime(release.observedAt) }}</time></div>
-                      <div v-if="isCurrentCandidate(candidate) && candidate.status === 'pending'" class="button-row gutter-top">
-                        <button type="button" class="button primary button-small" :disabled="busy || candidate.gate?.status !== 'ready' || taskBlocked" @click="decideCandidate(candidate, 'accept')">通过验收</button>
-                        <button type="button" class="button secondary button-small" :disabled="busy" @click="decideCandidate(candidate, 'return')">退回修改</button>
+                      <div v-for="release in data.releases.filter(entry => entry.candidateId === candidate.id)" :key="release.id" class="subline"><span class="badge badge-blue">{{ releaseClaim(release) }}</span><span>{{ release.environment }} · {{ release.notes }}<small>{{ [releaseVersion(release), release.sourceRef || '凭据未登记'].filter(Boolean).join(' · ') }}</small></span><time>{{ formatTime(release.observedAt) }}</time></div>
+                      <div v-if="!data.intakeReadOnly && isCurrentCandidate(candidate) && candidate.status === 'pending'" class="button-row gutter-top">
+                        <button type="button" class="button primary button-small" :disabled="busy || candidate.gate?.status !== 'ready' || taskBlocked || taskWorkflow?.intakeAcceptance === false" @click="decideCandidate(candidate, 'accept')">通过验收</button>
+                        <button type="button" class="button secondary button-small" :disabled="busy || taskWorkflow?.intakeAcceptance === false" @click="decideCandidate(candidate, 'return')">退回修改</button>
                       </div>
-                      <button v-else-if="!isCurrentCandidate(candidate) && candidate.status === 'pending' && delivery.handoffId === currentHandoff?.id && !['accepted', 'needs_changes'].includes(task.status)"
+                      <button v-else-if="!data.intakeReadOnly && !isCurrentCandidate(candidate) && candidate.status === 'pending' && delivery.handoffId === currentHandoff?.id && !['accepted', 'needs_changes'].includes(task.status)"
                         type="button" class="button secondary button-small gutter-top" :disabled="busy || taskBlocked" @click="reviewSelectedDelivery(delivery)">改验这份回报</button>
                       <details v-if="!exampleTask || (task.fixture && delivery.artifact?.content)" class="gutter-top">
                         <summary>验收详情与工具</summary>
                         <p class="muted">{{ candidate.label || '交付版本' }} · <code>{{ candidate.digest?.slice(0, 8) || candidate.id.slice(0, 8) }}</code></p>
-                        <div class="button-row gutter-top">
+                        <div v-if="!data.intakeReadOnly" class="button-row gutter-top">
                           <template v-if="isCurrentCandidate(candidate)">
                             <button v-if="task.fixture && delivery.artifact?.content" class="button secondary button-small" type="button" :disabled="busy" @click="quick('candidate.check', { id: candidate.id }, '合成检查结果已记录')">运行合成检查</button>
                             <button v-if="!isExampleFixture(candidate) && manualEvidenceCriteria.length && !candidateChecks(candidate).some(check => checkActionLabel(check, candidate) === '补充人工证据')" class="button secondary button-small" type="button" :disabled="busy" @click="addEvidence(candidate)">补充人工证据</button>
                             <button v-if="data.attachments.some(file => file.candidateId === candidate.id) && !candidateChecks(candidate).some(check => checkActionLabel(check, candidate) === '重新核验证据')" class="button secondary button-small" type="button" :disabled="busy" @click="verifyEvidence(candidate)">重新核验证据</button>
-                            <button v-if="candidate.status === 'accepted' && !exampleTask" class="button secondary button-small" type="button" :disabled="busy" @click="currentHandoff ? correctTask() : confirmTask()">开始新一轮</button>
+                            <button v-if="candidate.status === 'accepted' && !exampleTask && !intakeTask" class="button secondary button-small" type="button" :disabled="busy" @click="currentHandoff ? correctTask() : confirmTask()">开始新一轮</button>
                           </template>
                           <button v-if="!exampleTask" class="button secondary button-small" type="button" :disabled="busy" @click="recordRelease(candidate)">记录发布观察</button>
                         </div>
@@ -1813,15 +2157,20 @@ onUnmounted(() => {
                   </component>
                 </section>
               </details>
+              <TaskDiagnosis v-if="!intakeTask && !taskProject?.onboardingExample && (canSetTaskDiagnosis || taskDiagnosis)"
+                :diagnosis="taskDiagnosis" :decision="taskWorkflow?.ownerDecision" :instructions="currentDiagnosisInstructions"
+                :can-set="canSetTaskDiagnosis" :can-connect="Boolean(localConnection)" :busy="busy || data.intakeReadOnly"
+                :format-time="formatTime" :evidence-details="diagnosisEvidenceDetails"
+                @set="setTaskDiagnosis" @decide="answerOwnerDecision($event, true)" @connect="focusPanel('local-ai-connection')" @jump="jumpToDiagnosisEvidence" />
               <details v-if="!exampleTask" class="progressive-panel space-top">
                 <summary><Icon name="settings" :size="17" /><strong>任务设置与历史</strong></summary>
                 <div class="detail-record">
                   <div class="detail-meta"><span>修订 {{ task.revision }}</span><span v-if="task.baselineRef">代码基线 <code>{{ task.baselineRef.slice(0, 12) }}</code></span>
-                    <a v-if="task.ideaId" class="text-button" :href="'#ideas/idea/' + task.ideaId">来源想法<Icon name="arrow" :size="15" /></a>
+                    <a v-if="task.ideaId" class="text-button" :href="'#ideas/idea/' + task.ideaId">{{ data.ideas.some(item => item.id === task.ideaId && item.deliveryRequest) ? '查看需求原话' : '来源想法' }}<Icon name="arrow" :size="15" /></a>
                     <a v-if="sourceEngagement" class="text-button" :href="'#business/opportunity/' + sourceEngagement.opportunityId">委托范围<Icon name="arrow" :size="15" /></a>
                   </div>
                   <details v-if="task.activityHistory?.length" class="gutter-top"><summary>暂停、归档与恢复记录</summary><p v-for="(event, index) in task.activityHistory" :key="index">{{ taskAvailability({activity: event.to}) }} · {{ formatTime(event.at) }}</p></details>
-                  <div class="button-row gutter-top">
+                  <div v-if="!intakeTask" class="button-row gutter-top">
                     <button v-if="!taskInactive && !taskProject?.onboardingExample" class="button secondary button-small" type="button" :disabled="busy" @click="manageActivity(task, 'task', 'paused')">暂停任务</button>
                     <button v-if="!taskInactive && task.status === 'inbox'" class="button secondary button-small" type="button" :disabled="busy" @click="renameDraft">修改任务标题</button>
                     <button v-if="!taskInactive && !taskProject?.onboardingExample" class="button secondary button-small" type="button" :disabled="busy" @click="manageActivity(task, 'task', 'archived')">归档任务</button>
@@ -1830,25 +2179,29 @@ onUnmounted(() => {
                     <button v-if="task.criteria?.length && !task.scopeHold && task.status !== 'inbox'" class="button secondary button-small" type="button" :disabled="busy" @click="changeCriterionRule">设置证据条件</button>
                     <button v-if="canCorrect && currentHandoff && taskWorkflow?.stage === 'accepted'" class="button secondary button-small" type="button" :disabled="busy" @click="correctTask()">调整方向</button>
                   </div>
+                  <a v-else-if="data.intakeEnabled" class="text-button gutter-top" href="#intake">{{ data.intakeReadOnly ? '返回交付记录' : '回交付对话调整要求' }}</a>
                   <div v-for="rule in task.criterionRules" :key="rule.criterion" class="subline"><strong>{{ rule.criterion }}</strong><span>来源 {{ evidenceSourceLabels[rule.source] || '待补' }} · 环境 {{ rule.environment || '待补' }}{{ rule.requiresAttachment ? ' · 必须附证据' : '' }}</span></div>
                   <details v-if="task.history?.length" class="gutter-top"><summary>查看历史修订</summary><div v-for="item in task.history" :key="item.revision" class="subline"><strong>修订 {{ item.revision }}</strong><span>{{ item.title }}<small>{{ item.description }}</small><small>{{ item.criteria.join('、') }}</small></span><time>{{ formatTime(item.at) }}</time></div></details>
                 </div>
               </details>
               <details v-if="!exampleTask && (taskHandoffs.length || task.status !== 'inbox')" class="progressive-panel space-top">
-                <summary><Icon name="file" :size="17" /><strong>交接文件与 MCP 授权</strong></summary>
+                <summary><Icon name="file" :size="17" /><strong>{{ intakeTask ? '交接记录' : '交接文件与授权' }}</strong></summary>
                 <section id="task-handoff" class="panel" tabindex="-1">
-                  <div class="detail-record">
+                  <div v-if="!intakeTask" class="detail-record">
                     <button type="button" class="button secondary button-small" :disabled="busy || task.status === 'inbox' || taskBlocked" @click="createHandoff"><Icon name="file" :size="16" />生成交接包</button>
                   </div>
                   <article v-for="handoff in taskHandoffs.slice().reverse()" :key="handoff.id" class="detail-record">
                     <div class="record-title"><h3>交接包 · 修订 {{ handoff.revision }}<span v-if="oldHandoff(handoff)" class="muted"> · 历史</span></h3><time>{{ formatTime(handoff.createdAt) }}</time></div>
+                    <p v-if="oldHandoff(handoff) && taskHandoffReads.has(handoff.id)" class="muted">
+                      此交接曾被 AI 读取 · {{ formatTime(taskHandoffReads.get(handoff.id)) }}
+                    </p>
                     <p v-if="handoff.featureContext" class="muted">功能 {{ handoff.featureContext.path.map(part => part.name).join(' / ') }} · {{ handoff.featureContext.codeRefs.length }}/{{ handoff.featureContext.totalCodeRefs }} 处代码引用</p>
                     <p v-if="handoff.workBoundary">这次只改 {{ handoff.workBoundary.workScope }}</p>
                     <details v-if="handoff.selectedContext?.length"><summary>查看随包资料（{{ handoff.selectedContext.length }}）</summary><div v-for="entry in handoff.selectedContext" :key="entry.id" class="subline"><strong>{{ entry.title }}</strong><span>{{ entry.notes }}<small>{{ entry.source }}</small></span></div></details>
                     <div class="button-row gutter-top">
                       <button class="button secondary button-small" type="button" @click="download('task-package.json', handoff)"><Icon name="download" :size="15" />保存 JSON</button>
-                      <button class="button secondary button-small" type="button" :disabled="busy || oldHandoff(handoff) || taskBlocked" @click="submitDelivery(handoff)"><Icon name="upload" :size="15" />导入交付</button>
-                      <button class="button secondary button-small" type="button" :disabled="busy || oldHandoff(handoff) || taskBlocked" @click="createGrant(handoff)"><Icon name="lock" :size="15" />生成 MCP 授权</button>
+                      <button v-if="!intakeTask" class="button secondary button-small" type="button" :disabled="busy || oldHandoff(handoff) || taskBlocked" @click="submitDelivery(handoff)"><Icon name="upload" :size="15" />导入交付</button>
+                      <button v-if="!intakeTask && localConnection && !['accepted', 'needs_changes'].includes(task.status)" class="button secondary button-small" type="button" :disabled="busy || oldHandoff(handoff)" @click="focusPanel('local-ai-connection')"><Icon name="lock" :size="15" />连接本机 AI</button>
                     </div>
                     <div v-for="grant in data.grants.filter(item => item.handoffId === handoff.id)" :key="grant.id" class="subline">
                       <span>授权 {{ grant.id.slice(0, 8) }}</span><button class="text-button" type="button" :disabled="busy || Boolean(grant.revokedAt)" @click="quick('grant.revoke', { id: grant.id }, '授权已撤销')">{{ grant.revokedAt ? '已撤销' : '撤销' }}</button>
@@ -1869,13 +2222,15 @@ onUnmounted(() => {
                   <p v-else class="gutter-top">编排仅开放给演示配置任务。</p>
                 </div>
                 <article v-for="run in taskRuns.slice().reverse()" :key="run.id" class="detail-record">
-                  <div class="record-title"><h3>{{ run.mode === 'ollama' ? 'Ollama 本机模型' : '合成固定响应' }}</h3><span class="badge" :class="'badge-' + (statusColors[run.status] || 'neutral')">{{ statusNames[run.status] || run.status }}</span></div>
+                  <div class="record-title"><h3>{{ run.mode === 'ollama' ? 'Ollama 本机模型' : run.mode === 'fixture_rework' ? '合成自动退修 · 第 ' + (run.retryOf ? 2 : 1) + ' 次' : '合成固定响应' }}</h3><span class="badge" :class="'badge-' + (statusColors[run.status] || 'neutral')">{{ statusNames[run.status] || run.status }}</span></div>
                   <time>{{ formatTime(run.createdAt) }}</time>
                   <p v-if="run.reason" class="muted">{{ run.reason }}</p>
+                  <p v-if="run.recoveredAt" class="muted">已从保存的步骤继续 · {{ formatTime(run.recoveredAt) }}</p>
+                  <button v-if="run.candidateId" class="text-button" type="button" @click="focusPanel('candidate-' + run.candidateId)">查看本次核验证据</button>
                   <details v-if="run.input"><summary>查看输入预览</summary><pre>{{ JSON.stringify(run.input, null, 2) }}</pre></details>
                   <details v-for="step in run.steps" :key="step.id || step.role"><summary>{{ step.role === 'builder' ? 'Builder 提案' : 'Reviewer 审查' }}</summary><pre>{{ JSON.stringify(step.output, null, 2) }}</pre></details>
                   <div class="button-row gutter-top">
-                    <button v-if="run.status === 'awaiting_approval'" class="button primary button-small" type="button" :disabled="busy" @click="quick('run.approve', { id: run.id }, '运行已批准')">批准运行</button>
+                    <button v-if="run.status === 'awaiting_approval'" class="button primary button-small" type="button" :disabled="busy || (run.mode === 'fixture_rework' && !data.syntheticRework)" @click="quick('run.approve', { id: run.id }, '运行已批准')">批准运行</button>
                     <button v-if="['awaiting_approval', 'queued', 'running'].includes(run.status)" class="button secondary button-small" type="button" :disabled="busy" @click="quick('run.cancel', { id: run.id }, '运行已取消')">取消</button>
                     <button v-if="run.capacityUnconfirmed" class="button secondary button-small" type="button" :disabled="busy" @click="resumeProvider(run)">恢复派发</button>
                   </div>
@@ -1934,12 +2289,12 @@ onUnmounted(() => {
                   <h3 class="project-task-group">{{ group.label }}<span>{{ group.count }}</span></h3>
                   <template v-for="entry in group.entries" :key="entry.task.id">
                     <div v-if="!projectArchived && featuredTaskId === entry.task.id" class="queue-row project-focus-row">
-                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id) }}</small></span>
+                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id)[0].text }}</small></span>
                       <span v-if="entry.progress.label !== group.label && ['red', 'amber'].includes(entry.progress.tone)" class="badge" :class="'badge-' + entry.progress.tone">{{ entry.progress.label }}</span>
-                      <a class="button primary" :href="'#projects/task/' + entry.task.id + (entry.progress.action === '打开任务说明' ? '/handoff' : '')">{{ project.onboardingExample ? '打开示例任务' : entry.progress.action }}<Icon name="arrow" :size="15" /></a>
+                      <a class="button primary" :href="projectTaskLink(entry.task.id, entry.progress.action === '打开任务说明' ? 'handoff' : '')">{{ taskHistoryHits.has(entry.task.id) ? '查看匹配记录' : project.onboardingExample ? '打开示例任务' : entry.progress.action }}<Icon name="arrow" :size="15" /></a>
                     </div>
-                    <a v-else class="queue-row" :href="'#projects/task/' + entry.task.id">
-                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id) }}</small></span>
+                    <a v-else class="queue-row" :href="projectTaskLink(entry.task.id)">
+                      <span class="row-label"><b>{{ entry.task.title }}</b><small v-if="taskHistoryHits.has(entry.task.id)">{{ taskHistoryHits.get(entry.task.id)[0].text }}</small></span>
                       <span v-if="entry.progress.label !== group.label" class="badge" :class="'badge-' + entry.progress.tone">{{ entry.progress.label }}</span><Icon name="chevron" :size="16" class="row-arrow" />
                     </a>
                   </template>
@@ -1947,8 +2302,14 @@ onUnmounted(() => {
                 </template>
                 <details v-if="matchingInactive.length" :open="Boolean(matchingTaskIds)" class="detail-record">
                   <summary>暂停与归档（{{ matchingInactive.length }}）</summary>
-                  <a v-for="item in matchingInactive" :key="item.id" class="queue-row" :href="'#projects/task/' + item.id">
-                    <span class="row-label"><b>{{ item.title }}</b></span><span class="badge badge-neutral">{{ taskAvailability(item) }}</span>
+                  <a v-for="item in matchingInactive" :key="item.id" class="queue-row" :href="projectTaskLink(item.id)">
+                    <span class="row-label"><b>{{ item.title }}</b><small v-if="taskHistoryHits.has(item.id)">{{ taskHistoryHits.get(item.id)[0].text }}</small></span><span class="badge badge-neutral">{{ taskAvailability(item) }}</span>
+                  </a>
+                </details>
+                <details v-if="additionalHistoryHits.length" class="detail-record">
+                  <summary>更多匹配记录（{{ additionalHistoryHits.length }}）</summary>
+                  <a v-for="{ task: matchedTask, text, focus } in additionalHistoryHits" :key="focus" class="queue-row" :href="`#projects/task/${matchedTask.id}/${focus}`">
+                    <span class="row-label"><b>{{ matchedTask.title }}</b><small>{{ text }}</small></span><Icon name="chevron" :size="16" class="row-arrow" />
                   </a>
                 </details>
               </section>
@@ -1982,11 +2343,11 @@ onUnmounted(() => {
                   <h4 v-else>{{ group.label }} <span v-if="group.conflict" class="badge badge-red">观察冲突</span></h4>
                   <p v-if="!group.rows.length" class="muted">暂无发布或回滚记录</p>
                   <div v-for="event in group.rows" :key="event.id" class="release-fact">
-                    <div><span class="badge badge-neutral">{{ releaseLabel(event.outcome ?? event.status) }}</span>
-                      <strong v-if="event.runningVersion">运行版本 · {{ event.runningVersion }}</strong></div>
+                    <div><span class="badge badge-neutral">{{ releaseClaim(event) }}</span>
+                      <strong v-if="releaseVersion(event)">{{ releaseVersion(event) }}</strong></div>
                     <p>{{ event.notes }}</p>
-                    <small><time>{{ releaseClock.format(new Date(event.observedAt ?? event.createdAt)) }}</time><template v-if="event.sourceRef"> · {{ event.sourceRef }}</template> ·
-                      <a v-if="candidateRefs.has(event.candidateId)" class="text-button" :href="'#projects/task/' + candidateRefs.get(event.candidateId).taskId">关联候选 {{ candidateRefs.get(event.candidateId).label || event.candidateId }}</a><template v-else>候选未知</template>
+                    <small><time>{{ releaseClock.format(new Date(event.observedAt ?? event.createdAt)) }}</time> · {{ event.sourceRef || '凭据未登记' }} ·
+                      <a v-if="candidateRefs.has(event.candidateId)" class="text-button" :href="`#projects/task/${candidateRefs.get(event.candidateId).taskId}/candidate-${event.candidateId}`">关联候选 {{ candidateRefs.get(event.candidateId).label || event.candidateId }}</a><template v-else>候选未知</template>
                     </small>
                   </div>
                 </component>
@@ -1999,7 +2360,7 @@ onUnmounted(() => {
             <a class="button primary" href="#projects">返回我的项目<Icon name="arrow" :size="17" /></a>
           </section>
           <template v-else>
-            <header class="page-heading"><h1>我的项目</h1><button type="button" class="button primary" :disabled="busy" @click="createProject"><Icon name="plus" :size="18" />创建项目</button></header>
+            <header class="page-heading"><h1>我的项目</h1><button type="button" class="button primary" :disabled="busy" @click="createProject"><Icon name="plus" :size="18" />{{ data.demoMode ? '创建练习项目' : '创建项目' }}</button></header>
             <div v-if="!personalProjects.length" class="panel project-next"><div><h2>{{ archivedProjects.length ? '当前没有进行中的项目' : '还没有自己的项目' }}</h2></div><button v-if="!archivedProjects.length" type="button" class="button secondary" :disabled="busy" @click="openExample">体验账单示例</button></div>
             <div v-else class="project-grid">
               <a v-for="item in personalProjects" :key="item.id" class="project-card" :href="'#projects/project/' + item.id">

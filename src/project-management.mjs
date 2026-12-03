@@ -1,3 +1,5 @@
+import { hasUnconfirmedIntakeWriter } from './intake.mjs';
+
 const stoppedMessage = '请先停止受管运行或本机模型运行，确认已停止后再暂停或归档。';
 const changeError = (message, statusCode = 409) => { throw Object.assign(new Error(message), { statusCode }); };
 
@@ -23,7 +25,12 @@ export function hasUnsettledWork(state, taskIds) {
   return state.codexRuns.some(run => (taskIds.has(run.taskId) || taskIds.has(run.continuation?.sourceTaskId)) &&
     (run.uncertain || ['queued', 'running', 'cancelling'].includes(run.status))) ||
     state.runs.some(run => taskIds.has(run.taskId) &&
-      (run.capacityUnconfirmed || ['awaiting_approval', 'queued', 'running'].includes(run.status)));
+      (run.capacityUnconfirmed || ['awaiting_approval', 'queued', 'running'].includes(run.status))) ||
+    intakeWriterForTasks(state, taskIds);
+}
+
+function intakeWriterForTasks(state, taskIds) {
+  return hasUnconfirmedIntakeWriter(state, (dispatch) => taskIds.has(dispatch.binding.taskId));
 }
 
 function checkManagementRevision(item, data) {
@@ -57,6 +64,7 @@ export function setActivity(state, record, data, kind) {
   if (next !== 'active') {
     const tasks = project ? state.tasks.filter(task => task.projectId === record.id) : [record];
     const ids = new Set(tasks.map(task => task.id));
+    if (intakeWriterForTasks(state, ids)) changeError('项目主控尚未确认退出原写入进程。请在真实交付试点查看恢复记录。');
     if (hasUnsettledWork(state, ids)) changeError(stoppedMessage);
     const handoffs = new Set(state.handoffs.filter(item => ids.has(item.taskId)).map(item => item.id));
     for (const grant of state.grants) if (handoffs.has(grant.handoffId)) grant.revokedAt ??= new Date().toISOString();

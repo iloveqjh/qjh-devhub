@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createApp } from '../src/server.mjs';
 import { createStore } from '../src/store.mjs';
-import { manualHandoffInstructions } from '../web/src/handoff-view.js';
+import { localHandoffInstructions, localHandoffProgress, manualHandoffInstructions } from '../web/src/handoff-view.js';
 import { sortProjectActions, taskProgress } from '../web/src/workspace-view.js';
 import { applyAction } from '../src/core.mjs';
 import { emptyState } from '../src/store.mjs';
@@ -60,6 +60,10 @@ test('the project follows the current feature handoff, correction, delivery and 
   }
   const action = async (name, payload, expected) =>
     (await request('POST', `/api/actions/${name}`, payload, expected)).result;
+  const localConnection = async (handoff, at = Date.now()) => {
+    const view = await request('GET', '/api/state');
+    return localHandoffProgress(handoff, view.grants, view.audit, view.deliveries, at);
+  };
   const agent = (method, handoff, token, route = '', payload, expected = 200) =>
     request(method, `/api/agent/projects/${handoff.projectId}/handoffs/${handoff.id}${route}`, payload,
       expected, { host, authorization: `Bearer ${token}` });
@@ -81,13 +85,29 @@ test('the project follows the current feature handoff, correction, delivery and 
     assert.equal((await status()).stage, 'draft');
     await action('task.confirm', { id: task.id, expectedRevision: 1 });
     const first = await action('handoff.create', { taskId: task.id });
+    assert.deepEqual(await localConnection(first), { label: '未授权' });
     const firstGrant = await action('grant.create', { handoffId: first.id });
+    const instructions = localHandoffInstructions(first, '4496', firstGrant.id);
+    assert.match(instructions, new RegExp(`read ${project.id} ${first.id}`));
+    assert.match(instructions, new RegExp(`check ${project.id} ${first.id}`));
+    assert.match(instructions, /DEVHUB_PORT 应是 4496/);
+    assert.match(instructions, new RegExp(`local-${firstGrant.id}`));
+    assert.equal(instructions.includes(firstGrant.token), false);
     const beforeRead = await status();
     assert.equal(beforeRead.stage, 'waiting');
     assert.equal(beforeRead.observations.some((item) => item.kind === 'handoff_read'), false);
+    assert.deepEqual(await localConnection(first), { label: '等待 AI 读取', active: true });
     await agent('GET', first, firstGrant.token);
     await agent('GET', first, firstGrant.token);
     assert.equal((await status()).observations.filter((item) => item.kind === 'handoff_read').length, 1);
+    assert.equal(taskProgress(await status()).label, 'AI 已读取，等待回传');
+    assert.deepEqual(await localConnection(first), { label: 'AI 已读取，等待回传', active: true });
+    assert.deepEqual(await localConnection(first, Date.parse(firstGrant.expiresAt)), { label: '授权已失效' });
+    const anotherGrant = await action('grant.create', { handoffId: first.id });
+    assert.deepEqual(await localConnection(first), { label: 'AI 已读取，等待回传', active: true });
+    assert.notEqual(localHandoffInstructions(first, '4496', anotherGrant.id), instructions);
+    await action('grant.revoke', { id: anotherGrant.id });
+    assert.deepEqual(await localConnection(first), { label: 'AI 已读取，等待回传', active: true });
 
     const reportFor = (handoff, reportId) => ({
       projectId: project.id, taskId: task.id, handoffId: handoff.id, revision: handoff.revision,
@@ -105,10 +125,12 @@ test('the project follows the current feature handoff, correction, delivery and 
     assert.equal(beforeCorrection.latestDirection.approach, wrong.approach);
     assert.equal(beforeCorrection.latestDirection.source, 'agent');
     assert.equal(beforeCorrection.stage, 'waiting');
+    assert.equal(taskProgress(beforeCorrection).label, '已收到 AI 进展说明');
     assert.equal(beforeCorrection.recent.filter((item) => item.kind === 'direction').length, 1);
     assert.equal(beforeCorrection.latestDirection.id, reported.directionId);
 
     const revised = await action('task.correct', { id: task.id, expectedRevision: 1, direction: '按账单编号去重', reason: criterion });
+    assert.deepEqual(await localConnection(revised.handoff), { label: '未授权' });
     assert.equal(revised.task.revision, 2);
     assert.equal(revised.handoff.revision, 2);
     assert.equal(revised.handoff.correction.direction, '按账单编号去重');
@@ -129,6 +151,7 @@ test('the project follows the current feature handoff, correction, delivery and 
       artifact: { kind: 'git_commit', commit: 'a'.repeat(40) },
     });
     assert.equal((await status()).stage, 'reported');
+    assert.deepEqual(await localConnection(resumed), { label: '已收到 AI 回传', deliveryId: delivery.deliveryId });
     const candidate = await action('candidate.create', { deliveryId: delivery.deliveryId });
     assert.equal((await status()).stage, 'missing_evidence');
     await action('candidate.decide', { id: candidate.id, decision: 'accept', expectedGateDigest: candidate.gate.digest, reason: '缺少证据' }, 409);
@@ -161,6 +184,33 @@ test('the project follows the current feature handoff, correction, delivery and 
     assert.equal(newSnapshot.handoffRead, false);
     assert.equal(taskProgress(newSnapshot).group, 'action');
     assert.ok(newSnapshot.recent.some(event => event.kind === 'handoff_read'));
+    assert.ok(newSnapshot.observations.every(event => event.kind !== 'handoff_read'));
+    assert.equal((await agent('GET', nextHandoff, nextGrant.token, '', undefined, 409)).code, 'handoff_replaced');
+    await action('grant.create', { handoffId: nextHandoff.id }, 409);
+    const freshGrant = await action('grant.create', { handoffId: unread.id });
+    const progressReport = { ...right, ...reportFor(unread, 'needs-owner'), decision: { question: '继续用本地夹具吗？', options: ['继续', '暂停'] } };
+    const decisionRequest = await agent('POST', unread, freshGrant.token, '/direction', progressReport);
+    await agent('POST', unread, freshGrant.token, '/direction', { ...progressReport, reportId: 'try-replace' }, 409);
+    await agent('POST', unread, freshGrant.token, '/direction', { ...progressReport, reportId: 'update-work', decision: undefined });
+    const waitingOwner = await status();
+    assert.equal(waitingOwner.stage, 'owner_decision');
+    assert.equal(waitingOwner.ownerDecision.id, decisionRequest.directionId);
+    assert.equal(taskProgress(waitingOwner).label, '需要你决定');
+    const scoped = await agent('GET', unread, freshGrant.token, '/owner-decisions');
+    assert.equal(scoped.decisions[0].answer, null);
+    await agent('GET', unread, nextGrant.token, '/owner-decisions', undefined, 409);
+    await action('direction.answer', { id: decisionRequest.directionId, expectedRevision: 2, answer: '继续' }, 409);
+    await action('direction.answer', { id: decisionRequest.directionId, expectedRevision: 3, answer: '继续' });
+    const answerReplay = await action('direction.answer', { id: decisionRequest.directionId, expectedRevision: 3, answer: '继续' });
+    assert.equal(answerReplay.duplicate, true);
+    await action('direction.answer', { id: decisionRequest.directionId, expectedRevision: 3, answer: '暂停' }, 409);
+    assert.equal((await status()).ownerDecision, null);
+    assert.equal((await agent('GET', unread, freshGrant.token, '/owner-decisions')).decisions[0].answer.text, '继续');
+    const pending = await agent('POST', unread, freshGrant.token, '/direction', { ...progressReport, reportId: 'another-question' });
+    const replacement = await action('handoff.create', { taskId: task.id });
+    assert.equal((await status()).ownerDecision, null);
+    assert.notEqual(replacement.id, unread.id);
+    await action('direction.answer', { id: pending.directionId, expectedRevision: 3, answer: '旧交接不能回答' }, 409);
   } finally {
     await app.close();
     await store.close();
@@ -182,10 +232,13 @@ test('manual instructions preserve pinned locations and evidence conditions from
 });
 
 test('an approved required action precedes unrelated tasks even when registered later', () => {
-  const item = (id, planningRequired, stage) => ({ id, view: { planningRequired }, progress: taskProgress({ stage }) });
+  const item = (id, planningRequired, stage) => ({
+    id, view: { planningRequired, ownerDecision: stage === 'owner_decision' ? { question: '继续吗？' } : null }, progress: taskProgress({ stage }),
+  });
   const entries = [
     item('future', undefined, 'ready_to_handoff'), item('optional', false, 'ready_to_handoff'),
     item('waiting', true, 'dependency_wait'), item('current', true, 'ready_to_handoff'), item('review', true, 'ready_for_review'),
+    item('decision', false, 'owner_decision'),
   ];
-  assert.deepEqual(sortProjectActions(entries).map(entry => entry.id), ['review', 'current', 'optional', 'future']);
+  assert.deepEqual(sortProjectActions(entries).map(entry => entry.id), ['decision', 'review', 'current', 'optional', 'future']);
 });

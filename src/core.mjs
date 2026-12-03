@@ -9,13 +9,18 @@ import { buildWorkflow } from './workflow.mjs';
 import { assertCodexContinuation, manageCodexRun, queueApprovedSuccessor, staleCodexRuns } from './codex-jobs.mjs';
 import { assertHandoffDependencies, assertTaskDependencies, handlePlanning, planningContext } from './planning.mjs';
 import { handleOnboarding } from './onboarding.mjs';
+import { failedReviewChecks, priorConstraints } from './handoff-context.mjs';
+import {
+  consumeIntakeReceipt, handleIntakeOwner, intakeAcceptance, intakeRequestForTask,
+  intakeReviewEnvironment, intakeReviewSource, projectIntakeView, recoverInterruptedIntake as reopenInterruptedIntake,
+} from './intake.mjs';
 import { evaluateEvidence as evaluate, managedCheckEnvironment, managedCheckSource } from './project-checks.mjs';
+import { checkFixture, fixtureCriteria, fixturePath, isReworkFixture, reworkMode, reviewReworkFixture } from './synthetic-rework.mjs';
+import { closeInvalidDiagnosisRounds, recordDiagnosisRead, setDiagnosisRound, validateDiagnosisReport } from './diagnosis.mjs';
 
 const now = () => new Date().toISOString();
 const record = (fields) => ({ id: randomUUID(), ...fields, createdAt: now() });
 const activeRuns = new Set(['awaiting_approval', 'queued', 'running']);
-const fixturePath = 'settings.json';
-const fixtureCriteria = ['显示操作提示', '保留原有浅色主题'];
 const sha256 = /^[a-f0-9]{64}$/i;
 const gitCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const directionReportId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
@@ -67,12 +72,13 @@ function reference(data) {
   return ref.toLowerCase() || null;
 }
 
-function criterionRules(values, items) {
+function criterionRules(values, items, intake = false) {
   if (!Array.isArray(values) || values.length > items.length) fail(400, '验收规则必须对应当前验收条件。');
   const rules = values.map((value) => {
     if (!items.includes(value?.criterion)) fail(400, '验收规则不属于当前任务。');
     return { criterion: value.criterion, environment: text(value.environment, '环境', 100),
-      source: checkChoices(value.source, ['owner_observation', 'local_check', managedCheckSource], '证据来源'),
+      source: checkChoices(value.source, ['owner_observation', 'local_check', managedCheckSource,
+        ...(intake ? [intakeReviewSource] : [])], '证据来源'),
       requiresAttachment: value.requiresAttachment === true };
   });
   if (new Set(rules.map((rule) => rule.criterion)).size !== rules.length) fail(400, '同一验收条件只能有一条证据规则。');
@@ -151,7 +157,12 @@ function createHandoff(state, task, selectedMemoryIds = []) {
     ...(correction ? { correction } : {}),
     ...(plan ? { planningContext: plan } : {}),
   });
-  if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > 64 * 1024) fail(413, '交接包太大，请减少项目资料。');
+  const maxBytes = 64 * 1024;
+  if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > maxBytes) {
+    if (!plan?.dependencyTitles) fail(413, '交接包太大，请减少项目资料。');
+    delete plan.dependencyTitles;
+    if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > maxBytes) fail(413, '交接包太大，请减少项目资料。');
+  }
   const handoff = { ...envelope, inputDigest: digest(envelope) };
   state.handoffs.push(handoff);
   if (task.status === 'confirmed') task.status = 'handed_off';
@@ -174,7 +185,7 @@ function artifact(value) {
   return { path: fixturePath, content: { showHints: content.showHints, theme: content.theme } };
 }
 
-export function authorizeGrant(state, token) {
+export function authorizeGrant(state, token, { allowManagedReconciliation = false } = {}) {
   if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) fail(401, '缺少有效的 Agent 授权。');
   const hash = digest(token);
   const grant = state.grants.find((item) => !item.revokedAt && Date.parse(item.expiresAt) > Date.now() && fixedEqual(hash, item.tokenHash));
@@ -184,6 +195,7 @@ export function authorizeGrant(state, token) {
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
   assertWorkBoundary(state, task, handoff);
+  if (!(allowManagedReconciliation && grant.codexRunId)) assertLatestHandoff(state, task, handoff.id);
   if (grant.codexRunId) {
     const run = findRow(state.codexRuns, grant.codexRunId);
     if (run.status !== 'running' || run.grantId !== grant.id) fail(401, '当前受管运行授权已失效。');
@@ -199,6 +211,7 @@ function createGrant(state, handoff, scope = {}) {
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
   assertWorkBoundary(state, task, handoff);
+  if (!scope.codexRunId) assertLatestHandoff(state, task, handoff.id);
   const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
   const grant = record({ handoffId: handoff.id, projectId: handoff.projectId, tokenHash: digest(token),
     expiresAt: new Date(Date.now() + 3600_000).toISOString(), revokedAt: null, ...scope });
@@ -214,7 +227,9 @@ function reportContext(state, data, actor) {
   assertActiveHandoff(state, task, handoff);
   assertCurrent(task, handoff.revision);
   assertWorkBoundary(state, task, handoff);
-  if (data.revision !== handoff.revision || !fixedEqual(data.inputDigest, handoff.inputDigest)) fail(409, '报告与已保存的交接快照不匹配。');
+  if (data.revision !== handoff.revision || !fixedEqual(data.inputDigest, handoff.inputDigest)) {
+    fail(409, '报告与交接快照不匹配。请重新读取当前交接的修订号和输入摘要。', 'report_snapshot_mismatch');
+  }
   return { handoff, task };
 }
 
@@ -223,6 +238,7 @@ export function observeHandoffRead(state, grant) {
   if (!state.audit.some((entry) => entry.action === 'handoff.read' && entry.actorId === grant.id && entry.target === handoff.id)) {
     state.audit.push(record({ action: 'handoff.read', actor: 'agent', actorId: grant.id, target: handoff.id }));
   }
+  recordDiagnosisRead(state, findRow(state.tasks, handoff.taskId), handoff, grant, record);
   return handoff;
 }
 
@@ -259,7 +275,9 @@ function latestTaskHandoff(state, task) {
 }
 
 function assertLatestHandoff(state, task, handoffId) {
-  if (latestTaskHandoff(state, task)?.id !== handoffId) fail(409, '这份交接已被更新。请让 AI 使用当前任务说明回传。');
+  if (latestTaskHandoff(state, task)?.id !== handoffId) {
+    fail(409, '这份交接已被替换。请在任务页使用当前任务说明及新授权。', 'handoff_replaced');
+  }
 }
 
 function taskHasActiveRun(state, task) {
@@ -269,7 +287,7 @@ function taskHasActiveRun(state, task) {
 }
 
 function reportDirection(state, data, actor) {
-  const allowed = ['handoffId', 'projectId', 'taskId', 'revision', 'inputDigest', 'reportId', 'approach', 'reason', 'nextAction', 'assumptions'];
+  const allowed = ['handoffId', 'projectId', 'taskId', 'revision', 'inputDigest', 'reportId', 'approach', 'reason', 'nextAction', 'assumptions', 'decision', 'diagnosis'];
   if (Object.keys(data).some((key) => !allowed.includes(key))) fail(400, '方向汇报包含未知字段。');
   const { handoff, task } = reportContext(state, data, actor);
   assertLatestHandoff(state, task, handoff.id);
@@ -282,32 +300,101 @@ function reportDirection(state, data, actor) {
     nextAction: text(data.nextAction, '下一步', 800),
     assumptions: assumptions.map((item) => text(item, '待确认事项', 240)),
   };
+  if (data.decision !== undefined) {
+    const request = data.decision;
+    if (!request || typeof request !== 'object' || Array.isArray(request) ||
+        Object.keys(request).some(key => !['question', 'options'].includes(key))) fail(400, '需要负责人决定的事项格式有误。');
+    const options = request.options ?? [];
+    if (!Array.isArray(options) || options.length > 6) fail(400, '最多提供 6 个备选项。');
+    contents.decision = { question: text(request.question, '需要决定的问题', 500),
+      options: options.map(option => text(option, '备选项', 160)) };
+  }
+  if (data.diagnosis !== undefined) contents.diagnosis = validateDiagnosisReport(state, task, handoff, data.diagnosis, fail);
   const reportDigest = digest(contents);
   const existing = state.directionReports.find((entry) => entry.handoffId === handoff.id && entry.reportId === data.reportId);
   if (existing) {
-    if (existing.reportDigest !== reportDigest) fail(409, '同一汇报编号已用于其他内容。');
+    if (existing.reportDigest !== reportDigest) fail(409, '同一汇报编号已用于其他内容。', 'report_id_conflict');
     return { ...existing, duplicate: true };
   }
   if (['accepted', 'needs_changes'].includes(task.status)) fail(409, '当前修订已验收或退回，请检查任务状态。');
+  if (contents.decision && state.directionReports.some(entry => entry.handoffId === handoff.id && entry.decision && !entry.answer)) {
+    fail(409, '这份交接已有一个问题在等负责人答复。', 'owner_decision_pending');
+  }
   const entry = record({ projectId: task.projectId, taskId: task.id, handoffId: handoff.id, revision: handoff.revision,
     reportId: data.reportId, reportDigest, ...contents, source: 'agent' });
   state.directionReports.push(entry);
   return entry;
 }
 
+export function readOwnerDecisions(state, handoffId) {
+  const handoff = findRow(state.handoffs, handoffId);
+  const closed = ['accepted', 'needs_changes'].includes(findRow(state.tasks, handoff.taskId).status);
+  return state.directionReports.filter(entry => entry.handoffId === handoffId && entry.decision).slice(-12)
+    .map(({ id, revision, decision, answer, createdAt }) => ({
+      id, revision, ...decision, status: answer ? 'answered' : closed ? 'closed' : 'waiting', answer: answer ?? null, createdAt,
+    }));
+}
+
+function answerDecision(state, data) {
+  if (Object.keys(data).some(key => !['id', 'expectedRevision', 'answer'].includes(key))) fail(400, '负责人答复包含未知字段。');
+  const entry = findRow(state.directionReports, data.id);
+  if (!entry.decision) fail(404, '这条汇报没有待决定事项。');
+  const handoff = findRow(state.handoffs, entry.handoffId);
+  const task = findRow(state.tasks, entry.taskId);
+  assertActiveHandoff(state, task, handoff);
+  assertCurrent(task, data.expectedRevision);
+  assertLatestHandoff(state, task, handoff.id);
+  assertWorkBoundary(state, task, handoff);
+  const response = text(data.answer, '你的决定', 1200);
+  if (entry.answer?.text === response) return { ...entry, duplicate: true };
+  if (entry.answer || ['accepted', 'needs_changes'].includes(task.status)) fail(409, '这条待决定事项已结束。');
+  entry.answer = { text: response, at: now() };
+  return entry;
+}
+
+function setTaskDiagnosis(state, data) {
+  const allowed = ['taskId', 'handoffId', 'expectedRevision', 'expectedRoundId', 'enabled'];
+  if (Object.keys(data).some(key => !allowed.includes(key)) || typeof data.enabled !== 'boolean' ||
+      (data.expectedRoundId !== null && (typeof data.expectedRoundId !== 'string' || !data.expectedRoundId))) {
+    fail(400, '深度排查设置含有未知字段或格式无效。');
+  }
+  const task = findRow(state.tasks, data.taskId);
+  const handoff = findRow(state.handoffs, data.handoffId);
+  if (handoff.taskId !== task.id || handoff.projectId !== task.projectId) fail(404, '这条记录不存在或不可访问。');
+  assertActiveHandoff(state, task, handoff);
+  assertCurrent(task, data.expectedRevision);
+  assertLatestHandoff(state, task, handoff.id);
+  assertWorkBoundary(state, task, handoff);
+  assertTaskDependencies(state, task);
+  assertHandoffDependencies(state, task, handoff);
+  return setDiagnosisRound(state, task, handoff, data, { fail, record, now });
+}
+
 function refreshCandidateGate(state, candidate, task) {
   candidate.gate = evaluate(state, candidate, task);
 }
 
-export function attachEvidence(state, evidenceId, metadata) {
+function attachmentCapacity(state, count, bytes) {
+  if (state.attachments.length + count > 100) return '工作区附件数量已到上限。';
+  if (state.attachments.reduce((total, file) => total + file.size, 0) + bytes > 25 * 1024 * 1024) {
+    return '工作区附件已达到 25 MiB 备份容量上限。';
+  }
+  return null;
+}
+
+export function attachEvidence(state, evidenceId, metadata, actor = { name: 'owner' }) {
   const entry = findRow(state.evidence, evidenceId);
   const { candidate, task } = getCandidate(state, entry.candidateId);
+  if (entry.source === intakeReviewSource && (actor.name !== 'intake_reviewer' || entry.sourceIdentity !== actor.id)) {
+    fail(409, '独立复查的凭据只能由当前复查回执登记。');
+  }
   const files = state.attachments.filter((file) => file.evidenceId === evidenceId);
-  if (files.length >= 3 || state.attachments.length >= 100) fail(409, '此观察或工作区的附件数量已到上限。');
-  if (state.attachments.reduce((total, file) => total + file.size, 0) + metadata.size > 25 * 1024 * 1024) fail(409, '工作区附件已达到 25 MiB 备份容量上限。');
+  if (files.length >= 3) fail(409, '此观察的附件数量已到上限。');
+  const capacity = attachmentCapacity(state, 1, metadata.size);
+  if (capacity) fail(409, capacity);
   const attachment = { ...metadata, evidenceId, candidateId: candidate.id, projectId: task.projectId };
   state.attachments.push(attachment);
-  state.audit.push(record({ action: 'evidence.attachment', actor: 'owner', target: attachment.id }));
+  state.audit.push(record({ action: 'evidence.attachment', actor: actor.name, ...(actor.id && { actorId: actor.id }), target: attachment.id }));
   addEvidence(state, candidate, task, []);
   return attachment;
 }
@@ -368,11 +455,12 @@ export function currentReleaseObservations(releases) {
 
 function addEvidence(state, candidate, task, entries) {
   for (const entry of entries) state.evidence.push(entry);
-  if (candidate.status === 'accepted') {
+  const gate = evaluate(state, candidate, task);
+  if (candidate.status === 'accepted' && (gate.status !== 'ready' || gate.digest !== candidate.gate?.digest)) {
     candidate.status = 'pending';
     task.status = 'delivered';
   }
-  candidate.gate = evaluate(state, candidate, task);
+  candidate.gate = gate;
   return candidate;
 }
 
@@ -395,7 +483,7 @@ function staleRuns(state, taskIds) {
   }
 }
 
-function confirmTask(state, task, data) {
+function confirmTask(state, task, data, intake = false) {
   assertActiveTask(state, task);
   if (task.revision !== data.expectedRevision) fail(409, '任务已更新，请刷新再确认。');
   if (task.scopeHold && data.description === undefined && data.criteria === undefined) {
@@ -408,7 +496,7 @@ function confirmTask(state, task, data) {
     if (task.scopeHold) fail(409, '保留原证据条目，或在本表单选择明确移除被新范围替换的证据条件。');
     fail(409, '这项标准绑定了专门的证据条件。请先在任务设置中将该项切换为通用证据，再修改标准。');
   }
-  const nextRules = data.criterionRules === undefined ? priorRules : criterionRules(data.criterionRules, nextCriteria);
+  const nextRules = data.criterionRules === undefined ? priorRules : criterionRules(data.criterionRules, nextCriteria, intake);
   const description = data.description === undefined ? task.description : text(data.description, '任务说明', 4000, true);
   const title = data.title === undefined ? task.title : text(data.title, '任务标题', 140);
   if (task.status !== 'inbox') {
@@ -454,19 +542,31 @@ function changeWorkBoundary(state, task, data) {
 }
 
 function correctTask(state, data) {
-  const allowed = ['id', 'expectedRevision', 'direction', 'reason', 'previousHandoffId', 'selectedMemoryIds', 'criteria', 'description', 'criterionRules', 'progressDeliveryId'];
+  const allowed = ['id', 'expectedRevision', 'direction', 'reason', 'previousHandoffId', 'selectedMemoryIds', 'criteria', 'description', 'criterionRules', 'progressDeliveryId', 'workScope', 'retainedConstraints', 'reviewAttachmentIds'];
   if (Object.keys(data).some((key) => !allowed.includes(key))) fail(400, '纠偏请求包含未知字段。');
   const task = findRow(state.tasks, data.id);
   assertCurrent(task, data.expectedRevision);
   const fromRevision = task.revision;
+  let previousHandoff;
   if (data.previousHandoffId !== undefined) {
-    const previousHandoff = findRow(state.handoffs, data.previousHandoffId);
+    previousHandoff = findRow(state.handoffs, data.previousHandoffId);
     if (previousHandoff.taskId !== task.id || previousHandoff.projectId !== task.projectId) fail(404, '该任务中不存在此交接。');
     if (previousHandoff.revision !== fromRevision) fail(409, '上一交接已过期，请刷新任务状态。');
     assertLatestHandoff(state, task, previousHandoff.id);
   }
+  const retained = data.retainedConstraints ?? [];
+  const available = priorConstraints(previousHandoff?.correction);
+  if (!Array.isArray(retained) || new Set(retained).size !== retained.length || retained.some(item => !available.includes(item))) {
+    fail(400, '只能沿用上一份交接中明确选择的要求。');
+  }
+  const review = returnedReview(state, task, previousHandoff, data.reviewAttachmentIds ?? []);
   const direction = text(data.direction, '纠偏方向', 1600);
   const reason = text(data.reason, '纠偏说明', 2600, true);
+  const workScope = data.workScope === undefined ? task.workScope : text(data.workScope, '本次修改范围', 1200);
+  if (data.workScope !== undefined && findRow(state.projects, task.projectId).structureMode !== 'modular') fail(400, '此项目未按功能推进。');
+  if (workScope !== task.workScope && hasUnsettledWork(state, new Set([task.id]))) {
+    fail(409, '请先在本机确认当前运行及接续均已停止。');
+  }
   let priorProgress;
   if (data.progressDeliveryId) {
     const delivery = findRow(state.deliveries, data.progressDeliveryId);
@@ -475,11 +575,41 @@ function correctTask(state, data) {
     priorProgress = { deliveryId: delivery.id, revision: delivery.revision, source: delivery.source, summary: delivery.summary, artifact: delivery.artifact };
   }
   confirmTask(state, task, { expectedRevision: fromRevision, description: data.description, criteria: data.criteria, criterionRules: data.criterionRules });
+  if (data.workScope !== undefined) task.workScope = workScope;
   const correction = record({ projectId: task.projectId, taskId: task.id, fromRevision, revision: task.revision, direction, reason,
-    ...(data.previousHandoffId ? { previousHandoffId: data.previousHandoffId } : {}), ...(priorProgress && { priorProgress }), source: 'owner' });
+    ...(data.previousHandoffId ? { previousHandoffId: data.previousHandoffId } : {}), ...(priorProgress && { priorProgress }),
+    ...(retained.length && { retainedConstraints: retained }), ...(review && { returnedReview: review }), source: 'owner' });
   state.corrections.push(correction);
   const handoff = createHandoff(state, task, data.selectedMemoryIds);
   return { task, handoff, correction };
+}
+
+function returnedReview(state, task, previousHandoff, attachmentIds) {
+  if (!Array.isArray(attachmentIds) || attachmentIds.length > 8 || new Set(attachmentIds).size !== attachmentIds.length) {
+    fail(400, '每次退修最多选择 8 个不同的证据附件。');
+  }
+  const candidate = state.candidates.find(item => item.id === task.currentCandidateId && item.status === 'returned' &&
+    item.projectId === task.projectId && item.taskId === task.id && item.revision === task.revision);
+  const delivery = candidate && state.deliveries.find(item => item.id === candidate.deliveryId);
+  if (!previousHandoff || delivery?.handoffId !== previousHandoff.id) {
+    if (attachmentIds.length) fail(404, '可分享的退修证据不属于当前交接。');
+    return null;
+  }
+  const decision = candidate.decisions.at(-1);
+  if (decision?.decision !== 'return') return null;
+  const failedChecks = failedReviewChecks(candidate).map(({ criterion, source, environment, evidenceId, reason }) => ({
+    criterion, source, environment, ...(evidenceId && { evidenceId }), reason: (reason ?? '').slice(0, 500),
+  }));
+  const failedIds = new Set(failedChecks.map(check => check.evidenceId).filter(Boolean));
+  const attachments = attachmentIds.map(id => {
+    const file = findRow(state.attachments, id);
+    if (file.projectId !== task.projectId || file.candidateId !== candidate.id || !failedIds.has(file.evidenceId)) {
+      fail(404, '附件不属于本次被退回的失败项。');
+    }
+    const { filename, evidenceId, contentType, sha256, size } = file;
+    return { id, filename, evidenceId, contentType, sha256, size };
+  });
+  return { candidateId: candidate.id, revision: candidate.revision, decisionId: decision.id, failedChecks, attachments };
 }
 
 const workerActions = new Set(['run.claim', 'run.step', 'run.finish', 'run.fail']);
@@ -503,13 +633,113 @@ function createCandidate(state, delivery, task, { activate = true } = {}) {
   return candidate;
 }
 
+const intakeTaskHelpers = { createHandoff, confirmTask: (state, task, data) => confirmTask(state, task, data, true) };
+
+export function processIntakeReceipt(state, config, receiptId, { saveAttachment } = {}) {
+  return consumeIntakeReceipt(state, config, receiptId, {
+    ...intakeTaskHelpers, createCandidate, evaluate, saveAttachment,
+    submitDelivery(snapshot, data, actor) {
+      assertLatestHandoff(snapshot, findRow(snapshot.tasks, data.taskId), data.handoffId);
+      return submitDelivery(snapshot, data, actor);
+    },
+    reviewAttachmentCapacity(snapshot, checks) {
+      const bytes = checks.reduce((total, check) => total + Buffer.byteLength(check.evidence, 'utf8'), 0);
+      return attachmentCapacity(snapshot, checks.length, bytes);
+    },
+    addReviewEvidence(snapshot, candidate, task, check, reviewer, metadata) {
+      const observation = record({ candidateId: candidate.id, criterion: check.criterion, result: check.status,
+        notes: check.evidence.slice(0, 1600), environment: config.reviewEnvironment ?? intakeReviewEnvironment,
+        source: intakeReviewSource, sourceIdentity: reviewer });
+      snapshot.evidence.push(observation);
+      attachEvidence(snapshot, observation.id, metadata, { name: 'intake_reviewer', id: reviewer });
+    },
+  });
+}
+
+export function recoverInterruptedIntake(state, config, data) {
+  return reopenInterruptedIntake(state, config, data, intakeTaskHelpers);
+}
+
+function guardIntakeWriter(state, action, data, config) {
+  const changingTrackedTask = ['task.confirm', 'task.correct', 'task.rename', 'task.setFeature'].includes(action) &&
+    intakeRequestForTask(state, data.id);
+  const changingTrackedScope = action === 'engagement.change' && Array.isArray(data.affectedTaskIds) &&
+    data.affectedTaskIds.some((id) => intakeRequestForTask(state, id));
+  if (changingTrackedTask || changingTrackedScope) {
+    fail(409, '该任务由已登记的项目主控派工。请从真实交付试点补充要求。');
+  }
+  let taskId;
+  if (action === 'grant.create') taskId = findRow(state.handoffs, data.handoffId).taskId;
+  else if (action === 'codex.resume') taskId = findRow(state.codexRuns, data.id).taskId;
+  else if (action === 'run.approve') taskId = findRow(state.runs, data.id).taskId;
+  else if (['codex.start', 'run.create', 'handoff.create', 'delivery.submit'].includes(action)) taskId = data.taskId;
+  else if (action === 'candidate.create') taskId = findRow(state.deliveries, data.deliveryId).taskId;
+  if (taskId && (intakeRequestForTask(state, taskId) ||
+      config?.projectId && state.tasks.some((task) => task.id === taskId && task.projectId === config.projectId))) {
+    fail(409, '该隔离任务由已登记的项目主控派工，请在真实交付试点继续。');
+  }
+}
+
+function recordFixtureEvidence(state, candidate, task, checks) {
+  const entries = checks.map(({ criterion, result, reason }) => record({ candidateId: candidate.id, criterion,
+    result, notes: reason, source: 'local_check', environment: 'local-fixture' }));
+  return addEvidence(state, candidate, task, entries);
+}
+
+function prepareRun(state, task, mode, model, retry = {}) {
+  const handoff = createHandoff(state, task);
+  const run = record({ taskId: task.id, projectId: task.projectId, revision: task.revision, handoffId: handoff.id,
+    handoffDigest: handoff.inputDigest, mode, input: handoff, steps: [], status: 'awaiting_approval', model, ...retry });
+  state.runs.push(run);
+  return run;
+}
+
+function finishSyntheticRework(state, run, task, delivery, review) {
+  const candidate = createCandidate(state, delivery, task);
+  recordFixtureEvidence(state, candidate, task, review.checks);
+  run.candidateId = candidate.id;
+  if (candidate.gate.status === 'ready') {
+    run.reason = '固定复查已通过，等待负责人验收。';
+    return;
+  }
+  if (run.retryOf || candidate.gate.status !== 'blocked') {
+    run.status = 'failed';
+    run.reason = '复查仍不满足条件，请核对证据。';
+    return;
+  }
+
+  run.status = 'reworked';
+  run.reason = '固定复查发现技术失败，已登记一次返工。';
+  candidate.status = 'returned';
+  confirmTask(state, task, { expectedRevision: task.revision });
+  const retry = prepareRun(state, task, reworkMode, null, {
+    retryOf: run.id, requirementRevision: run.requirementRevision,
+    priorFailure: { candidateId: candidate.id, candidateDigest: candidate.digest,
+      checks: candidate.gate.checks.filter(check => check.status === 'failed') },
+    approvedAt: run.approvedAt, status: 'queued',
+  });
+  run.retryRunId = retry.id;
+  state.audit.push(record({ action: 'run.rework', actor: 'worker', actorId: run.id, target: retry.id }));
+}
+
 export function applyAction(state, action, data, actor, options = {}) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) fail(400, '请求内容无效。');
+  if (actor.name?.startsWith('intake_') && (actor.name !== 'intake_coordinator' || action !== 'task.create')) fail(404, '操作不可用。');
   if (actor.name === 'codex_worker' && !action.startsWith('codex.')) fail(404, '操作不可用。');
   if (actor.name === 'worker' ? !workerActions.has(action) : workerActions.has(action)) fail(404, '操作不可用。');
   if ((actor.name === 'agent' && !agentActions.has(action)) || (actor.name !== 'agent' && action === 'direction.report')) fail(404, '操作不可用。');
+  guardIntakeWriter(state, action, data, options.intake);
   let result;
   switch (action) {
+    case 'intake.submit':
+    case 'intake.revise': {
+      if (actor.name !== 'owner') fail(404, '操作不可用。');
+      result = handleIntakeOwner(state, action, data, options.intake, {
+        ...intakeTaskHelpers, createTask: (input) => applyAction(state, 'task.create', input,
+          { name: 'intake_coordinator', id: options.intake?.controllerId }),
+      });
+      break;
+    }
     case 'project.create': {
       const structure = checkChoices(data.structureMode ?? 'simple', ['simple', 'modular'], '项目推进方式');
       result = record({ name: text(data.name, '项目名称', 100), type: text(data.type, '项目类型', 60, true) || '个人项目', description: text(data.description, '项目简介', 1500, true),
@@ -521,6 +751,7 @@ export function applyAction(state, action, data, actor, options = {}) {
       const project = findRow(state.projects, data.id);
       assertActiveProject(project);
       if (project.onboardingExample) fail(409, '请在自己的项目使用按功能推进。');
+      if (options.intake?.projectId === project.id) fail(409, '请在自己的项目使用按功能推进，隔离试点的执行范围已固定。');
       if (project.structureMode === 'modular') { result = { ...project, duplicate: true }; break; }
       if (data.expectedManagementRevision !== (project.managementRevision ?? 0)) fail(409, '项目已变化，请刷新后再启用。');
       if (hasUnsettledWork(state, new Set(state.tasks.filter(task => task.projectId === project.id).map(task => task.id)))) {
@@ -555,6 +786,10 @@ export function applyAction(state, action, data, actor, options = {}) {
       const feature = data.featureId == null ? null : findRow(state.features, data.featureId);
       if (feature && feature.projectId !== project.id) fail(404, '该项目中不存在此功能。');
       const items = criteria(data.criteria);
+      if (data.prepareHandoff === true) {
+        if (actor.name !== 'owner' || project.structureMode === 'modular') fail(409, '只可在简单项目中同时准备交接。');
+        if (!items.length) fail(400, '先填写至少一项完成标准，再准备交接。');
+      }
       const workScope = text(data.workScope, '本次修改范围', 1200, true);
       const workKind = checkChoices(data.workKind ?? 'feature', ['feature', 'integration'], '任务类型');
       result = record({ projectId: project.id, title: text(data.title, '任务标题', 140),
@@ -563,17 +798,34 @@ export function applyAction(state, action, data, actor, options = {}) {
         ...(project.structureMode === 'modular' && { workScope, workKind }),
         criterionRules: criterionRules(data.criterionRules ?? [], items), status: 'inbox', revision: 1, scopeHold: false, history: [] });
       state.tasks.push(result);
+      if (data.prepareHandoff === true) {
+        applyAction(state, 'handoff.create', { taskId: result.id, confirmDraftRevision: result.revision }, actor, options);
+      }
       break;
     }
     case 'task.confirm': result = confirmTask(state, findRow(state.tasks, data.id), data); break;
     case 'task.correct': result = correctTask(state, data); break;
+    case 'task.diagnosis.set': {
+      if (actor.name !== 'owner') fail(404, '操作不可用。');
+      result = setTaskDiagnosis(state, data);
+      break;
+    }
     case 'task.setFeature': {
       const task = findRow(state.tasks, data.id);
       result = findRow(state.projects, task.projectId).structureMode === 'modular'
         ? changeWorkBoundary(state, task, data) : handleFeature(state, action, data);
       break;
     }
-    case 'handoff.create': result = createHandoff(state, findRow(state.tasks, data.taskId), data.selectedMemoryIds); break;
+    case 'handoff.create': {
+      const task = findRow(state.tasks, data.taskId);
+      if (data.confirmDraftRevision !== undefined) {
+        if (actor.name !== 'owner') fail(404, '操作不可用。');
+        if (task.status !== 'inbox') fail(409, '任务已更新，请刷新后再准备任务说明。');
+        applyAction(state, 'task.confirm', { id: task.id, expectedRevision: data.confirmDraftRevision }, actor, options);
+      }
+      result = createHandoff(state, task, data.selectedMemoryIds);
+      break;
+    }
     case 'delivery.submit': result = submitDelivery(state, data, actor); break;
     case 'delivery.receive': {
       if (actor.name !== 'owner') fail(404, '操作不可用。');
@@ -588,6 +840,11 @@ export function applyAction(state, action, data, actor, options = {}) {
       break;
     }
     case 'direction.report': result = reportDirection(state, data, actor); break;
+    case 'direction.answer': {
+      if (actor.name !== 'owner') fail(403, '只有负责人可以回答待决定事项。');
+      result = answerDecision(state, data);
+      break;
+    }
     case 'candidate.create': {
       const delivery = findRow(state.deliveries, data.deliveryId);
       const task = findRow(state.tasks, delivery.taskId);
@@ -615,27 +872,24 @@ export function applyAction(state, action, data, actor, options = {}) {
     case 'candidate.check': {
       const { candidate, task } = getCandidate(state, data.id);
       if (!task.fixture || !fixtureCriteria.every((criterion) => task.criteria.includes(criterion))) fail(409, '内置检查只用于演示配置的固定验收项。');
-      const { content } = findRow(state.deliveries, candidate.deliveryId).artifact;
-      if (!content) fail(409, '这份候选是引用产物，需记录人工验证。');
-      const results = [content.showHints, content.theme === 'light'];
-      const observations = [
-        '预期显示操作提示，实际' + (content.showHints ? '已显示。' : '未显示。'),
-        '预期保留浅色主题，实际是' + (content.theme === 'light' ? '浅色。' : '深色。'),
-      ];
-      const entries = fixtureCriteria.map((criterion, index) => record({ candidateId: candidate.id, criterion,
-        result: results[index] ? 'pass' : 'fail', notes: observations[index], source: 'local_check', environment: 'local-fixture' }));
-      result = addEvidence(state, candidate, task, entries);
+      const savedArtifact = findRow(state.deliveries, candidate.deliveryId).artifact;
+      if (!savedArtifact.content) fail(409, '这份候选是引用产物，需记录人工验证。');
+      result = recordFixtureEvidence(state, candidate, task, checkFixture(savedArtifact));
       break;
     }
     case 'evidence.add': {
       const { candidate, task } = getCandidate(state, data.candidateId);
       if (!task.criteria.includes(data.criterion)) fail(400, '验收项不属于当前修订。');
-      if (task.criterionRules?.some((rule) => rule.criterion === data.criterion && rule.source === managedCheckSource)) {
+      const rule = task.criterionRules?.find((item) => item.criterion === data.criterion);
+      if (rule?.source === managedCheckSource) {
         fail(409, '本项由 QJH DevHub 受管复跑验证。请在运行记录查看结果。');
       }
+      if (rule?.source === intakeReviewSource) fail(409, '本项证据由已登记的独立复查员返回。');
+      const environment = text(data.environment, '实际检查环境', 100, !rule) || 'desktop-review';
+      const observationOnly = rule && (rule.source !== 'owner_observation' || rule.environment !== environment);
       const entry = record({ candidateId: candidate.id, criterion: data.criterion,
         result: checkChoices(data.result, ['pass', 'fail'], '结果'), notes: text(data.notes, '实际观察', 2600),
-        environment: text(data.environment, '环境', 80, true) || 'desktop-review', source: 'owner_observation' });
+        environment, source: 'owner_observation', ...(observationOnly && { observationOnly: true }) });
       addEvidence(state, candidate, task, [entry]);
       result = entry;
       break;
@@ -643,6 +897,8 @@ export function applyAction(state, action, data, actor, options = {}) {
     case 'candidate.decide': {
       const { candidate, task } = getCandidate(state, data.id);
       const decision = checkChoices(data.decision, ['accept', 'return'], '决定');
+      const intakeReady = intakeAcceptance(state, task, candidate.id);
+      if (intakeReady !== null && actor.name !== 'owner') fail(409, '交付只可由负责人接受或退回。');
       if (decision === 'accept') {
         assertTaskDependencies(state, task);
         const delivery = findRow(state.deliveries, candidate.deliveryId);
@@ -660,6 +916,7 @@ export function applyAction(state, action, data, actor, options = {}) {
         result = { ...candidate, duplicate: true };
         break;
       }
+      if (decision === 'accept' && intakeReady === false) fail(409, '请先等当前候选的独立复查完成。');
       const reason = text(data.reason, '决定理由', 2600);
       if (candidate.status === 'returned' && decision === 'return' && previous?.decision === 'return' &&
           previous.gateDigest === gate.digest && previous.reason === reason) {
@@ -693,12 +950,13 @@ export function applyAction(state, action, data, actor, options = {}) {
       const projectId = candidate?.projectId ?? findRow(state.projects, data.projectId).id;
       if (data.projectId !== undefined && data.projectId !== projectId) fail(404, '此项目没有该候选。');
       if (!candidate && !data.observedAt) fail(400, '补录历史观察需要实际观察时间。');
+      const outcome = checkChoices(data.outcome ?? 'observed', ['published', 'reverted', 'observed'], '观察状态');
       result = record({ projectId, candidateId: candidate?.id ?? null, candidateDigest: candidate?.digest ?? null,
         environment: text(data.environment, '实际环境', 100), notes: text(data.notes, '实际发布观察', 2600),
         source: candidate ? 'owner_observation' : 'owner_historical_record',
-        observedAt: observationTime(data.observedAt), outcome: checkChoices(data.outcome ?? 'observed', ['published', 'reverted', 'observed'], '观察状态'),
+        observedAt: observationTime(data.observedAt), outcome,
         runningVersion: text(data.runningVersion, '观察到的运行版本', 200, true),
-        sourceRef: text(data.sourceRef, '凭据或来源说明', 500, Boolean(candidate)) });
+        sourceRef: text(data.sourceRef, '凭据或来源说明', 500, Boolean(candidate) && outcome === 'observed') });
       state.releases.push(result);
       break;
     }
@@ -715,17 +973,22 @@ export function applyAction(state, action, data, actor, options = {}) {
     }
     case 'run.create': {
       const task = findRow(state.tasks, data.taskId);
-      const mode = checkChoices(data.mode, ['fixture', 'ollama'], '运行模式');
+      const mode = checkChoices(data.mode, ['fixture', 'ollama', reworkMode], '运行模式');
       if (!task.fixture) fail(409, '受控编排只允许演示环境中的合成配置任务。');
+      if (mode === reworkMode && (actor.name !== 'owner' || !options.syntheticRework || !isReworkFixture(task) ||
+          findRow(state.projects, task.projectId).onboardingExample || ['accepted', 'needs_changes'].includes(task.status))) {
+        fail(409, '自动退修只用于已启用试点的固定演示配置任务。');
+      }
       if (mode === 'ollama' && !options.model) fail(409, '本机真实模型未启用或未固定模型摘要。');
-      const handoff = createHandoff(state, task);
-      result = record({ taskId: task.id, projectId: task.projectId, revision: task.revision, handoffId: handoff.id,
-        handoffDigest: handoff.inputDigest, mode, input: handoff, steps: [], status: 'awaiting_approval', model: mode === 'ollama' ? options.model : null });
-      state.runs.push(result);
+      result = prepareRun(state, task, mode, mode === 'ollama' ? options.model : null,
+        mode === reworkMode ? { requirementRevision: task.revision } : undefined);
       break;
     }
     case 'run.approve': {
       const run = checkRun(state, data, 'awaiting_approval');
+      if (run.mode === reworkMode && (actor.name !== 'owner' || !options.syntheticRework)) {
+        fail(409, '仅负责人可批准已启用的合成自动退修试点。');
+      }
       if (state.runs.filter((item) => item.status === 'queued').length >= 10) fail(409, '队列已满。');
       run.status = 'queued';
       run.approvedAt = now();
@@ -734,6 +997,7 @@ export function applyAction(state, action, data, actor, options = {}) {
     }
     case 'run.claim': {
       const run = checkRun(state, data, 'queued');
+      if (run.mode === reworkMode && !options.syntheticRework) fail(409, '未启用合成自动退修试点。');
       if (state.runs.some((item) => item.status === 'running')) fail(409, '已有运行占用执行槽。');
       if (run.mode === 'ollama' && state.runs.some((item) => item.capacityUnconfirmed)) fail(409, '需要先核对本机模型已空闲。');
       if (Date.now() - Date.parse(run.approvedAt) > 10 * 60_000) {
@@ -758,13 +1022,25 @@ export function applyAction(state, action, data, actor, options = {}) {
       const run = checkRun(state, data);
       if (run.steps.length !== 2) fail(409, '需要完成两个角色。');
       const [{ output: builder }, { output: reviewer }] = run.steps;
+      const pilot = run.mode === reworkMode;
+      const task = findRow(state.tasks, run.taskId);
+      if (pilot) {
+        const fixed = artifact(builder.artifact);
+        if (!options.syntheticRework || !isReworkFixture(task) || !fixed?.content ||
+          digest(reviewer) !== digest(reviewReworkFixture(fixed))) {
+          fail(409, '固定复查回执与当前合成候选不匹配。');
+        }
+        assertLatestHandoff(state, task, run.handoffId);
+      }
+      const source = run.mode === 'ollama' ? 'local_agent_claim' : 'fixture_agent_claim';
       const report = submitDelivery(state, { handoffId: run.handoffId, projectId: run.projectId, taskId: run.taskId,
         revision: run.revision, inputDigest: run.handoffDigest, reportId: run.id,
-        summary: `${run.mode === 'fixture' ? '模拟编排' : '本机模型'}\n${builder.summary}\n审查意见：${reviewer.summary}`.slice(0, 4000), artifact: builder.artifact },
-      { name: run.mode === 'fixture' ? 'fixture_agent_claim' : 'local_agent_claim', id: run.id, reportId: run.id });
+        summary: `${pilot ? '合成自动退修' : run.mode === 'fixture' ? '模拟编排' : '本机模型'}\n${builder.summary}\n审查意见：${reviewer.summary}`.slice(0, 4000), artifact: builder.artifact },
+      { name: source, id: run.id, reportId: run.id });
       run.status = 'succeeded';
       run.deliveryId = report.id;
       delete run.attemptToken;
+      if (pilot) finishSyntheticRework(state, run, task, report, reviewer);
       result = run;
       break;
     }
@@ -814,17 +1090,21 @@ export function applyAction(state, action, data, actor, options = {}) {
   }
   if (result === undefined) fail(404, '操作不可用。');
   if (action === 'engagement.change') staleRuns(state, data.affectedTaskIds);
+  closeInvalidDiagnosisRounds(state, now);
   if (!result.duplicate && action !== 'codex.step') {
     state.audit.push(record({ action, actor: actor.name, actorId: actor.id ?? null, target: result.id ?? result.run?.id ?? result.correction?.id ?? result.projectId ?? null }));
   }
   return result;
 }
 
-export function safeState(state, modelEnabled, codexEnabled = false) {
+export function safeState(state, modelEnabled, codexEnabled = false, intakeConfig, diagnosisTask) {
   const releaseSummary = currentReleaseObservations(state.releases);
-  const workflow = buildWorkflow(state, releaseSummary);
+  const workflow = buildWorkflow(state, releaseSummary, diagnosisTask);
   const replaceable = new Set(workflow.tasks.map((item) => item.replaceableRunId).filter(Boolean));
-  return { ...state, modelEnabled, codexEnabled, releaseSummary, workflow,
+  const { intakeRequests, intakeDispatches, intakeReceipts, diagnosisRounds, ...workspace } = state;
+  return { ...workspace, modelEnabled, codexEnabled, releaseSummary, workflow,
+    ...(diagnosisTask !== undefined && { directionReports: state.directionReports.filter(item => !item.diagnosis) }),
+    ...(intakeConfig && { intake: projectIntakeView(state, intakeConfig) }),
     engagements: state.engagements.map((item) => ({ ...item, summary: summarizeEngagement(item) })),
     grants: state.grants.map(({ tokenHash, ...item }) => item),
     codexRuns: state.codexRuns.map(({ grantId, pid, jobName, processStartedAt, plan, ...item }) =>

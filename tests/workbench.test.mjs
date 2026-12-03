@@ -45,6 +45,11 @@ test('same-origin authentication and single user authorization', async () => {
   const noOrigin = await app.inject({ method: 'POST', url: '/api/actions/project.create', headers: { host, cookie }, payload: { name: 'forged' } });
   assert.equal(noOrigin.statusCode, 403);
   assert.equal((await app.inject({ method: 'GET', url: '/api/state', headers: { host: 'other.test', cookie } })).statusCode, 403);
+  const workspace = await app.inject({ method: 'GET', url: '/api/state', headers: { host, cookie } });
+  assert.equal(workspace.json().intakeEnabled, false);
+  const intake = await app.inject({ method: 'GET', url: '/api/intake', headers: { host, cookie } });
+  assert.deepEqual(intake.json(), { enabled: false, items: [] });
+  await action('intake.submit', { raw: 'This workbench has no enabled pilot' }, 404);
   assert.equal((await store.read()).projects.length, 2);
   await action('run.claim', { id: 'guess' }, 404);
 });
@@ -151,18 +156,29 @@ test('MCP stdio bridge, scoped API, revocation and backup omit credentials', asy
   try {
     await stdio.connect(new StdioClientTransport({ command: process.execPath, args: ['src/mcp.mjs'], env: { DEVHUB_MCP_TOKEN: grant.token, DEVHUB_PORT: '45379' } }));
     const tools = (await stdio.listTools()).tools.map((item) => item.name).sort();
-    assert.deepEqual(tools, ['get_handoff', 'list_projects', 'report_direction', 'submit_delivery']);
+    assert.deepEqual(tools, ['get_diagnosis_context', 'get_handoff', 'get_owner_decisions', 'get_review_attachment', 'list_projects', 'report_direction', 'submit_delivery']);
     const result = await stdio.callTool({ name: 'get_handoff', arguments: { projectId: task.projectId, handoffId: handoff.id } });
     assert.equal(result.isError, undefined);
     assert.match(JSON.stringify(result.content), new RegExp(handoff.inputDigest));
     const report = { projectId: task.projectId, taskId: task.id, handoffId: handoff.id, revision: handoff.revision, inputDigest: handoff.inputDigest,
-      reportId: 'mcp-direction', approach: 'Edit the synthetic setting', reason: 'The fixture already has the toggle', nextAction: 'Check the current setting', assumptions: ['Only one synthetic file is involved'] };
+      reportId: 'mcp-direction', approach: 'Edit the synthetic setting', reason: 'The fixture already has the toggle', nextAction: 'Check the current setting',
+      assumptions: ['Only one synthetic file is involved'], decision: { question: 'Keep the existing fixture?', options: ['Keep', 'Stop'] } };
     const direction = (arguments_) => stdio.callTool({ name: 'report_direction', arguments: arguments_ });
     const posted = await direction(report);
     assert.equal(posted.isError, undefined, JSON.stringify(posted.content));
     assert.deepEqual((await direction(report)).structuredContent, { directionId: posted.structuredContent.directionId, duplicate: true });
-    const receipt = await stdio.callTool({ name: 'submit_delivery', arguments: { ...createReport(handoff), reportId: 'mcp-e2e' } });
+    const decisions = () => stdio.callTool({ name: 'get_owner_decisions', arguments: { projectId: task.projectId, handoffId: handoff.id } });
+    assert.equal((await decisions()).structuredContent.decisions[0].answer, null);
+    await action('direction.answer', { id: posted.structuredContent.directionId, expectedRevision: handoff.revision, answer: 'Keep' });
+    assert.equal((await decisions()).structuredContent.decisions[0].answer.text, 'Keep');
+    const delivery = () => stdio.callTool({ name: 'submit_delivery', arguments: { ...createReport(handoff), reportId: 'mcp-e2e' } });
+    const receipt = await delivery();
     assert.equal(receipt.isError, undefined, JSON.stringify(receipt.content));
+    const duplicate = await delivery();
+    assert.equal(duplicate.isError, undefined, JSON.stringify(duplicate.content));
+    assert.equal(duplicate.structuredContent.deliveryId, receipt.structuredContent.deliveryId);
+    assert.equal(duplicate.structuredContent.duplicate, true);
+    assert.equal((await store.read()).deliveries.filter(item => item.handoffId === handoff.id && item.reportId === 'mcp-e2e').length, 1);
     const { result: candidate } = await action('candidate.create', { deliveryId: receipt.structuredContent.deliveryId });
     await action('candidate.check', { id: candidate.id });
     const correction = { id: task.id, expectedRevision: task.revision, previousHandoffId: handoff.id, direction: 'Keep the theme unchanged' };
@@ -173,6 +189,8 @@ test('MCP stdio bridge, scoped API, revocation and backup omit credentials', asy
     const { inputDigest, ...snapshot } = revised.handoff;
     assert.equal(inputDigest, digest(snapshot));
     assert.equal((await direction({ ...report, reportId: 'stale-direction' })).isError, true);
+    await action('grant.revoke', { id: grant.id });
+    assert.equal((await delivery()).isError, true);
     assert.equal((await store.read()).evidence.filter((entry) => entry.candidateId === candidate.id).length, 2);
   } finally {
     await stdio.close();
@@ -181,7 +199,6 @@ test('MCP stdio bridge, scoped API, revocation and backup omit credentials', asy
   backup = (await app.inject({ method: 'GET', url: '/api/backup', headers: { host, cookie } })).json();
   assert.equal(backup.state.grants.length, 0);
   assert.equal(JSON.stringify(backup).includes(grant.token), false);
-  await action('grant.revoke', { id: grant.id });
   assert.equal((await app.inject({ method: 'GET', url: '/api/agent/projects', headers: { host, authorization: `Bearer ${grant.token}` } })).statusCode, 401);
 });
 

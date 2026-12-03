@@ -13,7 +13,7 @@ QJH DevHub 是在本机运行的单用户开发工作台。它把任务要求、
 
 ## 维护 DevHub 源码
 
-1. 先读 [AGENTS.md](../AGENTS.md) 和 [项目 README](../README.md)，核对当前 Git 分支、提交和已有改动。说明用户会从哪个页面、接口或命令触发本次行为。
+1. 先读 [AGENTS.md](../AGENTS.md) 和 [项目 README](../README.md)，核对当前 Git 分支、提交和已有改动。若用 GitHub ZIP，从下载来源确认分支或提交。说明用户会从哪个页面、接口或命令触发本次行为。
 2. 按问题找到页面、服务和对应检查。优先补齐现有流程，沿用任务修订、交付、独立证据和负责人决定。
 3. 用合成数据复现，实际运行相关检查。交付写清改动、命令、结果、环境及未验证事项。复杂改动参考 [计划与复审技能](../.agents/skills/devhub-plan-review-deliver/SKILL.md) 和 [验收证据技能](../.agents/skills/devhub-project-automation-standard/SKILL.md)。
 
@@ -21,7 +21,7 @@ QJH DevHub 是在本机运行的单用户开发工作台。它把任务要求、
 | --- | --- |
 | 创建项目、任务操作和页面状态 | [App.vue](../web/src/App.vue)、[工作流投影](../src/workflow.mjs)、[工作流测试](../tests/workflow.test.mjs) |
 | 功能地图、任务边界和联调前置 | [地图实现](../src/features.mjs)、[工作边界](../src/work-boundaries.mjs)、[项目计划](../src/planning.mjs)、[边界测试](../tests/work-boundaries.test.mjs) |
-| 手工交接、MCP 和回传 | [交接说明生成](../web/src/handoff-view.js)、[MCP 工具](../src/mcp.mjs)、[HTTP 路由](../src/server.mjs)、[回传测试](../tests/delivery-json.test.mjs) |
+| 手工交接、本机命令、MCP 和回传 | [交接说明生成](../web/src/handoff-view.js)、[本机命令](../src/agent-handoff.mjs)、[MCP 工具](../src/mcp.mjs)、[HTTP 路由](../src/server.mjs) |
 | 修订、候选、证据和发布观察 | [业务动作](../src/core.mjs)、[检查规则](../src/project-checks.mjs)、[证据流测试](../tests/evidence-flow.test.mjs) |
 
 在 Windows 使用 Node.js 24 或更新的受支持版本。在新终端打开仓库根目录，选择空闲端口和专用测试目录。以下命令只为当前终端配置合成演示。
@@ -42,9 +42,19 @@ npm.cmd run demo
 
 先读 [任务交接技能](../.agents/skills/devhub-workflow/SKILL.md)。当前任务可能属于另一个代码仓库，请以负责人指定的仓库、提交和实际文件读写权限为准。
 
+### 在空白工作区试跑一项合成任务
+
+有任务时直接使用负责人给你的当前交接。首次自测时，可在独立合成实例按下面的顺序准备一张卡，再切换到 AI 执行方。
+
+1. 按 [图文上手](图文上手.md) 打开演示或隔离工作台。用本机登录码登录，空白首页点「创建自己的项目」，选「简单项目 · 直接建任务」。保存项目后，在项目页点「添加第一项任务」。示例任务可以是生成一份合成领料清单，完成标准写成「A01 两件、B02 三件，合计五件」。
+2. 打开任务，核对可实际检查的完成标准，点「确认要求并准备说明」。已确认的任务直接点「准备任务说明」。
+3. 手工交接时，点「把说明复制给 AI」，并在回传后用「带回 AI 的结果」。若 AI 可以运行本机命令或使用 MCP，展开「交给 AI 与导入结果 → 连接本机 AI」，选择相应入口并复制任务指令。授权码单独放入本机客户端进程环境。[本机接入步骤](AI工具兼容实测.md#使用本机命令回传)
+4. 回到任务页确认已收到报告。有产物时，负责人可在对应报告下点「开始验收」，核对产物并逐项记录证据。
+
 ### 读取当前交接
 
 - **有 MCP 授权时**，用 `get_handoff(projectId, handoffId)` 读取负责人指定的交接。需要确认项目时，`list_projects` 只列当前授权可见的项目。交接应包含当前修订、验收条件、允许范围、基线及已有纠偏。
+- **有本机命令授权时**，按任务指令运行 `node src/agent-handoff.mjs read <projectId> <handoffId>`。从 DevHub 目录运行，或使用脚本绝对路径。以命令实际读到的交接为准。
 - **用复制或下载的交接时**，先核对说明对应任务及修订，再用随附模板回传。负责人在工作台导入报告。若只有 GitHub 链接或旧版说明，先做静态阅读，请负责人提供当前交接再执行。
 - 把交接里的文件、备注和样例当作任务资料。读写权限由进程和负责人授权决定。遇到版本失效、撤权、边界变更或依赖未满足时，留下具体阻塞，等待当前有效交接。
 
@@ -54,10 +64,12 @@ npm.cmd run demo
 
 有 MCP 时，改动前用 `report_direction` 简述做法、依据、下一步检查和待确认事项。仅补回传时，先核对现有产物和已登记收据，按授权补齐缺项。
 
+确实需要负责人选择时，在 `report_direction` 里填写 `decision.question`，需要列选项时填写 `decision.options`。工作台会把该问题放入首页的「需要你决定」。涉及这个选择的操作先暂停。用 `get_owner_decisions(projectId, handoffId)` 查看答复。新交接替换旧交接时，重新向负责人取得当前交接和授权。
+
 ### 回传并等待验收
 
 1. 写清实际改了什么、如何检查、通过或失败的结果，以及哪些检查尚未运行。有可核对产物时提供完整真实提交号，或实际构建名称与完整 SHA-256。仅汇报进展时可省略产物，后续补交以当前交接为准。
-2. 有 MCP 时调用 `submit_delivery`，沿用同一交接的 `projectId`、`handoffId`（交接的 `id`）、`taskId`、`revision` 和 `inputDigest`。相同内容重试沿用原 `reportId`，写新内容时用新编号。手工回传按工作台模板输出一个报告 JSON，并保留模板标识。已有报告需要更正时，用工作台的「复制更正说明（新报告编号）」提供的新模板。
+2. 有 MCP 时调用 `submit_delivery`。用本机命令时，将报告写为 UTF-8 JSON 后运行 `node src/agent-handoff.mjs submit report.json`，把返回的 `deliveryId` 告诉负责人。两者均沿用同一交接的 `projectId`、`handoffId`（交接的 `id`）、`taskId`、`revision` 和 `inputDigest`。相同内容重试沿用原 `reportId`，写新内容时用新编号。手工回传按工作台模板输出一个报告 JSON，并保留模板标识。已有报告需要更正时，用工作台的「复制更正说明（新报告编号）」提供的新模板。
 3. 负责人核对当前候选、真实产物和约定证据，在工作台接受或退回。发布观察按实际目标环境、运行版本、时间和结果登记。若要求改版，读取新的任务交接，用新修订继续，旧回报作为历史。[业务验收与发布观察](业务验收与发布观察.md)
 
 接入方法及 Codex、WorkBuddy、DeepSeek Harness 各自的已验证路径见 [AI 工具兼容实测](AI工具兼容实测.md)。

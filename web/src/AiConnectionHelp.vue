@@ -7,9 +7,10 @@ const props = defineProps({
   instructions: String,
   managedConfigured: Boolean,
   managedAvailable: Boolean,
+  localConnection: Object,
   busy: Boolean,
 })
-const emit = defineEmits(['manual', 'start', 'submit', 'copied'])
+const emit = defineEmits(['manual', 'start', 'submit', 'copied', 'connect', 'receipt'])
 
 const titleId = useId()
 const text = computed(() => props.instructions?.trim() || '')
@@ -64,6 +65,14 @@ defineExpose({ copyInstructions })
       </div>
     </template>
     <p v-else>请先处理当前任务的前置条件或范围变更。</p>
+    <details v-if="localConnection" id="local-ai-connection" tabindex="-1" class="connection-mode">
+      <summary>连接本机 AI <span class="connection-status" role="status">{{ localConnection.label }}</span></summary>
+      <div class="button-row">
+        <button v-if="localConnection.deliveryId" type="button" class="button secondary" @click="$emit('receipt', localConnection.deliveryId)">查看 AI 回传</button>
+        <button type="button" class="button secondary" :disabled="busy" @click="$emit('connect', 'command')">用本机命令交接</button>
+        <button type="button" class="button secondary" :disabled="busy" @click="$emit('connect', 'mcp')">用 MCP 交接</button>
+      </div>
+    </details>
     <details v-if="managedConfigured" class="connection-mode">
       <summary>在本机用 Codex 执行</summary>
       <template v-if="managedAvailable">
@@ -84,6 +93,7 @@ details { font-size: 12px; color: var(--muted); }
 summary { cursor: pointer; }
 .connection-mode { border-top: 1px solid var(--line); padding-top: 9px; }
 .connection-mode summary { font-size: 13px; color: var(--text); }
+.connection-status { margin-inline-start: 6px; color: var(--muted); }
 .connection-mode p, .connection-mode button { margin-top: 7px; }
 textarea { width: 100%; resize: vertical; margin-top: 7px; padding: 7px; border: 1px solid var(--line); border-radius: 6px; line-height: 1.4; color: var(--text); }
 </style>

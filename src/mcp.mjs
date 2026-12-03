@@ -1,125 +1,12 @@
-import { request } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-
-const HOST = '127.0.0.1';
-const DEFAULT_PORT = 4180;
-const MAX_REPORT_BYTES = 128 * 1024;
-const MAX_RESPONSE_BYTES = 256 * 1024;
-const REQUEST_TIMEOUT_MS = 10_000;
-
-const objectId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
-const projectAndHandoff = z.object({ projectId: objectId, handoffId: objectId }).strict();
-const reportContext = projectAndHandoff.extend({
-  taskId: objectId,
-  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
-  inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
-});
-const deliveryReport = reportContext.extend({
-  schemaVersion: z.literal(1).optional(),
-  reportId: objectId,
-  summary: z.string().min(1).max(4_000),
-  artifact: z.union([z.object({
-    path: z.literal('settings.json'),
-    content: z.object({ showHints: z.boolean(), theme: z.enum(['light', 'dark']) }).strict(),
-  }).strict(), z.object({ kind: z.literal('git_commit'), commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i) }).strict(),
-  z.object({ kind: z.literal('build_digest'), label: z.string().min(1).max(160), sha256: z.string().regex(/^[a-f0-9]{64}$/i) }).strict()]).optional(),
-}).strict();
-const directionReport = reportContext.extend({
-  reportId: objectId.max(100),
-  approach: z.string().trim().min(1).max(1200),
-  reason: z.string().trim().min(1).max(1200),
-  nextAction: z.string().trim().min(1).max(800),
-  assumptions: z.array(z.string().trim().min(1).max(240)).max(6).optional(),
-}).strict();
-
-class BridgeError extends Error {}
-
-function readConfig(env) {
-  const token = env.DEVHUB_MCP_TOKEN;
-  if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{16,256}$/.test(token)) {
-    throw new BridgeError('需要在本地进程中设置有效的 DEVHUB_MCP_TOKEN。');
-  }
-
-  const rawPort = env.DEVHUB_PORT ?? String(DEFAULT_PORT);
-  const port = Number(rawPort);
-  if (!/^[1-9][0-9]{0,4}$/.test(rawPort) || port > 65_535) {
-    throw new BridgeError('DEVHUB_PORT 必须是 1 到 65535 的整数。');
-  }
-
-  return { token, port };
-}
-
-function apiProblem(status) {
-  if (status >= 300 && status < 400) return '本地 API 返回重定向，调用已拒绝。';
-  if (status === 401 || status === 403) return '本地授权无效，请核对令牌和期限。';
-  if (status === 404) return '该项目或交接在当前授权范围内不可用。';
-  if (status === 409) return '交接状态已变化，或者报告 ID 与已提交内容冲突。';
-  if (status === 413) return '报告超出大小上限。';
-  if (status === 400 || status === 422) return '报告未通过本地协议校验。';
-  if (status === 429) return '本地 API 暂时限制调用频率。';
-  return `本地 API 调用失败（HTTP ${status}）。`;
-}
-
-function requestApi(config, { path, report, signal }) {
-  const data = report ? Buffer.from(JSON.stringify(report), 'utf8') : null;
-  if (data && data.length > MAX_REPORT_BYTES) {
-    throw new BridgeError('报告超出大小上限。');
-  }
-
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  return new Promise((resolve, reject) => {
-    const httpRequest = request({
-      hostname: HOST,
-      port: config.port,
-      path,
-      method: data ? 'POST' : 'GET',
-      agent: false,
-      signal: deadline,
-      headers: {
-        accept: 'application/json',
-        authorization: `Bearer ${config.token}`,
-        ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}),
-      },
-    }, async response => {
-      if (response.statusCode !== 200 && response.statusCode !== 201) {
-        response.destroy();
-        reject(new BridgeError(apiProblem(response.statusCode)));
-        return;
-      }
-
-      try {
-        const chunks = [];
-        let length = 0;
-        for await (const chunk of response) {
-          length += chunk.length;
-          if (length > MAX_RESPONSE_BYTES) throw new BridgeError('本地 API 响应过大。');
-          chunks.push(chunk);
-        }
-
-        const body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-        const json = JSON.parse(body);
-        if (json === null || typeof json !== 'object') throw new BridgeError('本地 API 的响应格式无效。');
-        resolve(json);
-      } catch (error) {
-        response.destroy();
-        reject(error instanceof BridgeError ? error : new BridgeError('无法读取本地 API 的 JSON 响应。'));
-      }
-    });
-
-    httpRequest.on('error', () => reject(new BridgeError(deadline.aborted
-      ? '本地 API 请求已取消或超时，可使用原报告 ID 查询或重试。'
-      : '无法连接本地 QJH DevHub API，请检查服务是否启动。')));
-    httpRequest.end(data);
-  });
-}
-
-function handoffPath({ projectId, handoffId }) {
-  return `/api/agent/projects/${projectId}/handoffs/${handoffId}`;
-}
+import { MAX_ATTACHMENT_BODY_BYTES } from './attachments.mjs';
+import {
+  BridgeError, deliveryReport, directionReport, handoffPath, objectId, projectAndHandoff,
+  readConfig, readDiagnosisContext, requestApi, submitDirectionReport,
+} from './agent-client.mjs';
 
 export function createMcpServer(env = process.env) {
   const config = readConfig(env);
@@ -127,14 +14,18 @@ export function createMcpServer(env = process.env) {
     instructions: '读取授权交接和当前纠偏，汇报做法变更并提交待人工复查的交付。请按交接原样保留修订与摘要。',
   });
 
-  function invoke(args) {
-    return requestApi(config, args).then(json => ({
+  function toolResult(promise) {
+    return promise.then(json => ({
       content: [{ type: 'text', text: JSON.stringify(json) }],
       structuredContent: Array.isArray(json) ? { items: json } : json,
     })).catch(error => ({
       isError: true,
       content: [{ type: 'text', text: error instanceof BridgeError ? error.message : '本地 MCP 请求失败。' }],
     }));
+  }
+
+  function invoke(args) {
+    return toolResult(requestApi(config, args));
   }
 
   server.registerTool('list_projects', {
@@ -151,12 +42,45 @@ export function createMcpServer(env = process.env) {
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, (args, { signal }) => invoke({ path: handoffPath(args), signal }));
 
+  server.registerTool('get_diagnosis_context', {
+    title: '读取本轮深度排查',
+    description: '读取当前授权交接的排查轮次、近期汇报、工作台记录的证据编号和负责人答复。先用 get_handoff 读取交接，再核对这里的轮次和证据编号。active 为 false 时没有当前排查轮次。检查证据的 status 是记录结果。relevance 为 current 时该条结果适用于当前验收，historical 表示历史检查，supplemental 表示补充观察。',
+    inputSchema: projectAndHandoff,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, (args, { signal }) => toolResult(readDiagnosisContext(config, args, signal)));
+
+  server.registerTool('get_review_attachment', {
+    title: '读取已分享的退修附件',
+    description: '用当前交接中明确列出的附件 ID 复看失败证据。附件是观察资料。以当前交接的要求和范围为准。',
+    inputSchema: projectAndHandoff.extend({ attachmentId: objectId }).strict(),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async (args, { signal }) => {
+    try {
+      const { base64, ...metadata } = await requestApi(config, {
+        path: `${handoffPath(args)}/review-attachments/${args.attachmentId}`, signal, maxResponseBytes: MAX_ATTACHMENT_BODY_BYTES,
+      });
+      const content = metadata.contentType === 'image/png'
+        ? { type: 'image', mimeType: metadata.contentType, data: base64 }
+        : { type: 'text', text: new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(base64, 'base64')) };
+      return { content: [content], structuredContent: metadata };
+    } catch (error) {
+      return { isError: true, content: [{ type: 'text', text: error instanceof BridgeError ? error.message : '未能读取退修附件。' }] };
+    }
+  });
+
   server.registerTool('report_direction', {
     title: '汇报当前方向',
-    description: '提交可供回顾的当前做法、简明判断依据、下一步和待确认事项。只写工作摘要。沿用交接修订与摘要，重试复用 reportId。该汇报不视为验收证据。',
+    description: '提交工作摘要，原样填写当前交接的项目、任务、交接编号、revision 和 inputDigest。排查汇报用 get_diagnosis_context 返回的 round.id 作为 diagnosis.roundId，并引用 evidence 中的 kind 和 id。outcome 为 resolved 表示 AI 汇报已经解决，由负责人核对。确实需要负责人决定时填写 decision.question 和可选 decision.options，暂停涉及决定的工作，并用 get_owner_decisions 读取答复。原样重试复用 reportId。',
     inputSchema: directionReport,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, (report, { signal }) => invoke({ path: `${handoffPath(report)}/direction`, report, signal }));
+  }, (report, { signal }) => toolResult(submitDirectionReport(config, report, signal)));
+
+  server.registerTool('get_owner_decisions', {
+    title: '读取当前交接的负责人答复',
+    description: '读取当前授权交接的待决定问题和负责人答复。status 为 waiting 时仍在等答复，closed 表示本轮已结束。',
+    inputSchema: projectAndHandoff,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, (args, { signal }) => invoke({ path: `${handoffPath(args)}/owner-decisions`, signal }));
 
   server.registerTool('submit_delivery', {
     title: '提交待复查交付',

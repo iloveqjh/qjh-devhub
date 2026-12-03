@@ -1,4 +1,4 @@
-import { record, reject, text } from './lifecycle.mjs';
+import { checkRevision, record, reject, text } from './lifecycle.mjs';
 
 const exampleKind = 'devhub-onboarding-bills-v1';
 const exampleCriteria = ['显示操作提示', '保留原有浅色主题'];
@@ -20,6 +20,52 @@ function createProject(input, apply) {
     projectId: project.id, title: taskTitle || '完成第一项可验收成果', criteria: criterion ? [criterion] : [],
   }) : null;
   return { projectId: project.id, taskId: task?.id ?? null };
+}
+
+function captureRequest(input, apply) {
+  fields(input, ['request']);
+  const cleaned = text(input.request, '需求原话', { limit: 3000 });
+  if (input.request.length > 3000) reject(400, '需求原话最多 3000 字。');
+  const idea = apply('idea.create', { title: cleaned.split(/\r?\n/, 1)[0].slice(0, 140), notes: cleaned });
+  idea.notes = input.request;
+  idea.deliveryRequest = true;
+  return idea;
+}
+
+function routeRequest(state, input, apply) {
+  fields(input, ['id', 'expectedRevision', 'projectId', 'title', 'criteria', 'featureId', 'scope']);
+  const idea = currentRequest(state, input);
+  if (idea.status !== 'inbox') reject(409, '请先恢复或核对这份需求草稿。');
+  const project = state.projects.find(item => item.id === input.projectId);
+  if (!project) reject(404, '找不到项目。');
+  const feature = input.featureId == null ? null : record(state.features, input.featureId, '功能');
+  if (feature && feature.projectId !== project.id) reject(404, '该项目中不存在此功能。');
+  if (feature && (feature.kind !== 'feature' || state.features.some(node => node.parentId === feature.id))) {
+    reject(409, '请选择一个具体的末级功能。');
+  }
+  const scope = text(input.scope, '本次修改范围', { limit: 1200, required: false });
+  const task = apply('task.create', {
+    projectId: project.id, title: input.title, criteria: input.criteria,
+    ...(feature && { featureId: feature.id }),
+    ...(project.structureMode === 'modular' ? { workScope: scope } : { description: scope }),
+  });
+  task.ideaId = idea.id;
+  Object.assign(idea, { status: 'promoted', projectId: task.projectId, routedTaskId: task.id, revision: idea.revision + 1 });
+  return { id: idea.id, projectId: task.projectId, taskId: task.id };
+}
+
+function currentRequest(state, input) {
+  const idea = record(state.ideas, input.id, '需求草稿');
+  if (idea.deliveryRequest !== true) reject(404, '找不到需求草稿。');
+  checkRevision(idea, input.expectedRevision);
+  return idea;
+}
+
+function setRequestStatus(state, input, apply) {
+  fields(input, ['id', 'expectedRevision', 'status']);
+  currentRequest(state, input);
+  if (!['inbox', 'paused', 'archived'].includes(input.status)) reject(400, '请选择有效的需求状态。');
+  return apply('idea.update', input);
 }
 
 function resolveExample(state, project) {
@@ -58,7 +104,7 @@ function openExample(state, input, apply) {
   const preview = apply('feature.create', { projectId, parentId: component.id, kind: 'feature', name: 'CSV 预览反馈' });
   const first = apply('task.create', {
     projectId, featureId: feature.id, title: '让新用户看到操作提示',
-    description: '让第一次打开账单整理器的人看到操作提示，同时保留浅色主题。',
+    description: '只在账单整理器里增加首次导入提示。继续使用现有的浅色界面。',
     criteria: exampleCriteria,
   });
   first.fixture = true;
@@ -117,6 +163,9 @@ function simulateExampleDelivery(state, input, apply, applyExample) {
 export function handleOnboarding(state, action, input, { apply, applyExample }) {
   switch (action) {
     case 'onboarding.createProject': return createProject(input, apply);
+    case 'onboarding.captureRequest': return captureRequest(input, apply);
+    case 'onboarding.routeRequest': return routeRequest(state, input, apply);
+    case 'onboarding.setRequestStatus': return setRequestStatus(state, input, apply);
     case 'onboarding.openExample': return openExample(state, input, apply);
     case 'onboarding.simulateExampleDelivery': return simulateExampleDelivery(state, input, apply, applyExample);
     case 'onboarding.retryExample': {

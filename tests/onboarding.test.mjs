@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyAction } from '../src/core.mjs';
+import { deliveryDraftSuggestion } from '../src/intake-draft.mjs';
 import { createApp } from '../src/server.mjs';
 import { createStore, digest, emptyState, exportBackup, restoreBackup } from '../src/store.mjs';
 
@@ -8,9 +9,9 @@ const host = '127.0.0.1:4180';
 const browserHeaders = { host, origin: `http://${host}`, 'x-devhub-request': '1' };
 const lessonKind = 'devhub-onboarding-bills-v1';
 
-async function workbench(t) {
+async function workbench(t, { demoMode = false } = {}) {
   const store = await createStore({ directory: 'memory://' });
-  const { app } = createApp({ store, ownerCode: 'synthetic-onboarding', runWorker: false });
+  const { app } = createApp({ store, ownerCode: 'synthetic-onboarding', runWorker: false, demoMode });
   t.after(async () => { await app.close(); await store.close(); });
   const login = await app.inject({ method: 'POST', url: '/api/session', headers: browserHeaders, payload: { code: 'synthetic-onboarding' } });
   assert.equal(login.statusCode, 200, login.body);
@@ -20,8 +21,191 @@ async function workbench(t) {
     assert.equal(response.statusCode, expected, response.body);
     return response.json();
   }
-  return { send, store };
+  return { send, store, app, headers };
 }
+
+test('delivery intake preserves the raw request, needs an owner to choose a project, and only creates a draft', async (t) => {
+  const { send, store } = await workbench(t);
+  const source = '  校园的旧课和打印旧单都出现了。\n先别部署。  ';
+  const { result: captured, state } = await send('onboarding.captureRequest', { request: source });
+  assert.equal(captured.notes, source);
+  assert.equal(state.tasks.length, 0);
+  assert.equal(state.handoffs.length, 0);
+  const { result: first } = await send('project.create', { name: '合成校园', structureMode: 'modular' });
+  const { result: other } = await send('project.create', { name: '合成打印' });
+  const route = { id: captured.id, expectedRevision: 1, title: '只核对课表旧课', criteria: ['新课仅保留一条'] };
+  await send('onboarding.routeRequest', route, 404);
+  assert.equal((await store.read()).ideas[0].status, 'inbox');
+  const { result } = await send('onboarding.routeRequest', { ...route, projectId: first.id });
+  await send('onboarding.routeRequest', { ...route, projectId: other.id }, 409);
+  const fixed = await store.read();
+  assert.equal(fixed.tasks.length, 1);
+  assert.equal(fixed.tasks[0].status, 'inbox');
+  assert.equal(fixed.tasks[0].description, '');
+  assert.equal(fixed.tasks[0].ideaId, captured.id);
+  assert.equal(fixed.ideas[0].routedTaskId, result.taskId);
+  assert.equal(fixed.handoffs.length, 0);
+  assert.equal(fixed.grants.length, 0);
+  const restored = emptyState();
+  restoreBackup(restored, exportBackup(fixed));
+  assert.equal(restored.ideas[0].notes, source);
+  assert.equal(restored.tasks[0].projectId, first.id);
+});
+
+test('a complete simple task can prepare its first handoff in one owner action', async (t) => {
+  const { send, store } = await workbench(t);
+  const { result: project } = await send('project.create', { name: '合成简易项目' });
+  const { result: modular } = await send('project.create', { name: '合成功能项目', structureMode: 'modular' });
+  const fields = { projectId: project.id, title: '只统计未读通知', criteria: ['有两条未读'] };
+  await send('task.create', { ...fields, criteria: [], prepareHandoff: true }, 400);
+  await send('task.create', { ...fields, projectId: modular.id, prepareHandoff: true }, 409);
+  assert.equal((await store.read()).tasks.length, 0);
+  const { result: draft } = await send('task.create', fields);
+  assert.equal(draft.status, 'inbox');
+  const { result: prepared } = await send('task.create', { ...fields, prepareHandoff: true });
+  const saved = await store.read();
+  assert.equal(prepared.status, 'handed_off');
+  assert.equal(saved.handoffs.length, 1);
+  assert.equal(saved.handoffs[0].taskId, prepared.id);
+  assert.equal(saved.handoffs[0].revision, prepared.revision);
+  assert.deepEqual(saved.handoffs[0].criteria, fields.criteria);
+  assert.equal(saved.grants.length + saved.codexRuns.length, 0);
+});
+
+test('intake prefills only literal fields for a uniquely named project and a specific feature', () => {
+  const projects = [
+    { id: 'campus', name: '青山校园', structureMode: 'modular' },
+    { id: 'trial', name: '青山校园测试', structureMode: 'modular' },
+    { id: 'printing', name: '打印工作台' },
+    { id: 'old', name: '旧校务', activity: 'archived' },
+  ];
+  const features = [
+    { id: 'timetable', projectId: 'trial', name: '课表', kind: 'module' },
+    { id: 'change', projectId: 'trial', parentId: 'timetable', name: '课表改期', kind: 'feature' },
+    { id: 'print', projectId: 'printing', name: '课表改期', kind: 'feature' },
+    { id: 'import', projectId: 'trial', parentId: 'timetable', name: '课表导入', kind: 'feature' },
+  ];
+  const request = '青山校园测试的课表改期还有旧课。\n范围：只改本地课表\n验收：旧课不再显示\n验收标准：当前课只出现一次';
+  assert.deepEqual(deliveryDraftSuggestion(request, projects, features), {
+    projectId: 'trial', featureId: 'change', title: '青山校园测试的课表改期还有旧课。',
+    scope: '只改本地课表', criteria: ['旧课不再显示', '当前课只出现一次'],
+  });
+  assert.deepEqual(deliveryDraftSuggestion('青山校园测试和青山校园都还有旧课', projects, features), {});
+  assert.deepEqual(deliveryDraftSuggestion('旧校务课表出错', projects, features), {});
+  assert.deepEqual(deliveryDraftSuggestion('那个又出问题了，先处理掉', projects, features), {});
+  assert.deepEqual(deliveryDraftSuggestion('青山校园测试的课表都要看看。', projects, features), { projectId: 'trial' });
+  assert.deepEqual(deliveryDraftSuggestion('青山校园测试：课表改期与课表导入都出错', projects, features), { projectId: 'trial' });
+  assert.deepEqual(deliveryDraftSuggestion(request, projects, [...features, { ...features[1], id: 'other-leaf' }]), { projectId: 'trial' });
+  assert.deepEqual(deliveryDraftSuggestion('打印工作台\n任务：检查积压\n范围：只查队列', projects, features), {
+    projectId: 'printing', title: '检查积压', scope: '只查队列',
+  });
+});
+
+test('an intake draft can be parked and restored without losing its source or merging feature boundaries', async (t) => {
+  const { send, store } = await workbench(t);
+  const source = '青山校园课表出错。另一项打印先不处理。';
+  const { result: request } = await send('onboarding.captureRequest', { request: source });
+  const { result: campus } = await send('project.create', { name: '青山校园', structureMode: 'modular' });
+  const { result: other } = await send('project.create', { name: '打印工作台' });
+  const { result: parent } = await send('feature.create', { projectId: campus.id, name: '课表', kind: 'module' });
+  const { result: leaf } = await send('feature.create', { projectId: campus.id, parentId: parent.id, name: '课表改期', kind: 'feature' });
+  const { result: foreign } = await send('feature.create', { projectId: other.id, name: '队列查询', kind: 'feature' });
+  const base = { id: request.id, expectedRevision: request.revision, projectId: campus.id, featureId: leaf.id,
+    title: '检查课表改期', scope: '只核对改期后的条目', criteria: ['只显示一条改期后的课'] };
+  const { result: paused } = await send('onboarding.setRequestStatus', { id: request.id, expectedRevision: 1, status: 'paused' });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.notes, source);
+  await send('onboarding.routeRequest', { ...base, expectedRevision: paused.revision }, 409);
+  await send('onboarding.setRequestStatus', { id: request.id, expectedRevision: 1, status: 'inbox' }, 409);
+  const { result: archived } = await send('onboarding.setRequestStatus', { id: request.id, expectedRevision: paused.revision, status: 'archived' });
+  assert.equal(archived.status, 'archived');
+  const { result: restored } = await send('onboarding.setRequestStatus', { id: request.id, expectedRevision: archived.revision, status: 'inbox' });
+  const routed = { ...base, expectedRevision: restored.revision };
+  await send('onboarding.routeRequest', { ...routed, featureId: foreign.id }, 404);
+  await send('onboarding.routeRequest', { ...routed, featureId: parent.id }, 409);
+  const { result, state } = await send('onboarding.routeRequest', routed);
+  assert.equal(state.handoffs.length, 0);
+  const task = state.tasks.find(item => item.id === result.taskId);
+  assert.equal(task.featureId, leaf.id);
+  assert.equal(task.workScope, base.scope);
+  assert.equal(task.status, 'inbox');
+  await send('onboarding.setRequestStatus', { id: request.id, expectedRevision: restored.revision + 1, status: 'paused' }, 409);
+  const { result: handoff } = await send('handoff.create', { taskId: task.id, confirmDraftRevision: task.revision });
+  assert.deepEqual(handoff.workBoundary.featurePath, [parent.id, leaf.id]);
+  assert.equal(handoff.workBoundary.workScope, base.scope);
+  assert.doesNotMatch(JSON.stringify(handoff), /另一项打印/);
+  const backupTarget = emptyState();
+  restoreBackup(backupTarget, exportBackup(await store.read()));
+  assert.equal(backupTarget.ideas.find(item => item.id === request.id).routedTaskId, result.taskId);
+});
+
+test('state polling skips the unchanged body, authenticates first and refreshes after a mutation', async (t) => {
+  const { app, headers, send, store } = await workbench(t);
+  const check = (requestHeaders = headers) => app.inject({ method: 'GET', url: '/api/state', headers: requestHeaders });
+  const initial = await check();
+  assert.equal(initial.statusCode, 200);
+  const tag = initial.headers.etag;
+  assert.match(tag, /^"workspace-/);
+  await store.mutate(() => null);
+  const conditional = { ...headers, 'if-none-match': tag };
+  const unchanged = await check(conditional);
+  assert.equal(unchanged.statusCode, 304);
+  assert.equal(unchanged.body, '');
+  assert.equal(unchanged.headers['cache-control'], 'no-store');
+  assert.equal((await check({ ...browserHeaders, 'if-none-match': tag })).statusCode, 401);
+  await send('onboarding.captureRequest', { request: '有新需求' });
+  const changed = await check(conditional);
+  assert.equal(changed.statusCode, 200);
+  assert.notEqual(changed.headers.etag, tag);
+  assert.equal(changed.json().ideas[0].notes, '有新需求');
+  assert.equal((await check({ ...headers, 'if-none-match': changed.headers.etag })).statusCode, 304);
+});
+
+test('confirming and preparing a draft uses the same owner transaction and preserves scope checks', async (t) => {
+  const { send, store } = await workbench(t, { demoMode: true });
+  const { result: project, state: initial } = await send('project.create', { name: '合成考勤', structureMode: 'modular' });
+  assert.equal(initial.demoMode, true);
+  assert.equal(Object.hasOwn(await store.read(), 'demoMode'), false);
+  const { result: task } = await send('task.create', { projectId: project.id, title: '一张汇总表', criteria: ['排除空号'] });
+  await send('handoff.create', { taskId: task.id, confirmDraftRevision: task.revision }, 401, browserHeaders);
+  await send('handoff.create', { taskId: task.id, confirmDraftRevision: task.revision + 1 }, 409);
+  await send('handoff.create', { taskId: task.id, confirmDraftRevision: task.revision }, 409);
+  const blocked = await store.read();
+  assert.equal(blocked.tasks[0].status, 'inbox');
+  assert.equal(blocked.handoffs.length, 0);
+  assert.equal(blocked.audit.some(item => item.action === 'task.confirm'), false);
+
+  const { result: feature } = await send('feature.create', { projectId: project.id, kind: 'feature', name: '有效签到统计' });
+  await send('task.setFeature', { id: task.id, expectedRevision: task.revision, featureId: feature.id, workScope: '仅汇总当前 CSV' });
+  const updated = (await store.read()).tasks.find(item => item.id === task.id);
+  const { result: handoff, state } = await send('handoff.create', { taskId: task.id, confirmDraftRevision: updated.revision });
+  assert.equal(handoff.revision, updated.revision);
+  assert.equal(handoff.workBoundary.workScope, '仅汇总当前 CSV');
+  assert.deepEqual(handoff.criteria, ['排除空号']);
+  assert.deepEqual(handoff.selectedContext, []);
+  assert.equal(state.tasks[0].status, 'handed_off');
+  assert.equal(state.grants.length, 0);
+  assert.equal(state.deliveries.length, 0);
+  assert.equal(state.handoffs.length, 1);
+  await send('handoff.create', { taskId: task.id, confirmDraftRevision: updated.revision }, 409);
+
+  await send('task.correct', {
+    id: task.id, expectedRevision: updated.revision, previousHandoffId: handoff.id,
+    direction: '输出汇总 CSV', workScope: '',
+  }, 400);
+  const corrected = await send('task.correct', {
+    id: task.id, expectedRevision: updated.revision, previousHandoffId: handoff.id,
+    direction: '输出汇总 CSV', workScope: '只写入新的汇总 CSV，保留输入',
+  });
+  assert.equal(corrected.result.handoff.revision, updated.revision + 1);
+  assert.equal(corrected.result.handoff.workBoundary.workScope, '只写入新的汇总 CSV，保留输入');
+  assert.equal(corrected.state.handoffs[0].workBoundary.workScope, '仅汇总当前 CSV');
+  assert.equal(corrected.state.tasks[0].history.at(-1).workScope, '仅汇总当前 CSV');
+
+  const { result: incomplete } = await send('task.create', { projectId: project.id, title: '待补充完成标准' });
+  await send('handoff.create', { taskId: incomplete.id, confirmDraftRevision: incomplete.revision }, 400);
+  assert.equal((await store.read()).tasks.find(item => item.id === incomplete.id).status, 'inbox');
+});
 
 test('onboarding atomically starts an owner project and optional draft from plain fields', async (t) => {
   const { store, send } = await workbench(t);
@@ -33,6 +217,7 @@ test('onboarding atomically starts an owner project and optional draft from plai
     name: ' 账单复盘 ', goal: ' 找到本周重复记录 ', taskTitle: ' 核对同金额账单 ', criterion: ' 不合并不同编号的账单 ',
   });
   const project = state.projects.find((item) => item.id === result.projectId);
+  assert.equal(state.demoMode, false);
   const task = state.tasks.find((item) => item.id === result.taskId);
   assert.equal(project.name, '账单复盘');
   assert.equal(project.description, '找到本周重复记录');

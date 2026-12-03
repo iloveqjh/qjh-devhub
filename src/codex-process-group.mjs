@@ -13,6 +13,7 @@ using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 public static class DevHubJob {
@@ -61,7 +62,7 @@ public static class DevHubJob {
     try { return Active(job) == 0; }
     finally { CloseHandle(job); }
   }
-  public static int Run(string name, string exe, string args, string cwd, IDictionary environment) {
+  public static int Run(string name, string exe, string args, string cwd, IDictionary environment, bool duplex) {
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
     if (Marshal.GetLastWin32Error() == 183) { CloseHandle(job); throw new InvalidOperationException("Job name already in use."); }
@@ -72,15 +73,34 @@ public static class DevHubJob {
       if (!AssignProcessToJobObject(job, self.Handle)) throw new Win32Exception();
     }
     // Loss of the DevHub server closes the writer even if its cleanup hooks cannot run.
-    var owner = new Thread(() => { try { Console.In.Read(); } finally { Environment.Exit(125); } });
-    owner.IsBackground = true;
-    owner.Start();
+    if (!duplex) {
+      var owner = new Thread(() => { try { Console.In.Read(); } finally { Environment.Exit(125); } });
+      owner.IsBackground = true;
+      owner.Start();
+    }
     var info = new ProcessStartInfo(exe, args) { UseShellExecute=false, CreateNoWindow=true,
       WorkingDirectory=cwd, RedirectStandardInput=true };
     info.EnvironmentVariables.Clear();
     foreach (DictionaryEntry pair in environment) info.EnvironmentVariables.Add((string)pair.Key, (string)pair.Value);
     using (var cli = Process.Start(info)) {
-      cli.StandardInput.Close();
+      if (duplex) {
+        Console.Error.WriteLine("DEVHUB_JOB_CHILD " + cli.Id);
+        var owner = new Thread(() => {
+          try {
+            var input = cli.StandardInput.BaseStream;
+            var encoding = new UTF8Encoding(false);
+            string line;
+            while ((line = Console.In.ReadLine()) != null) {
+              var bytes = encoding.GetBytes(line + "\\n");
+              input.Write(bytes, 0, bytes.Length);
+              input.Flush();
+            }
+          } catch {}
+          finally { Environment.Exit(125); }
+        });
+        owner.IsBackground = true;
+        owner.Start();
+      } else cli.StandardInput.Close();
       cli.WaitForExit();
       int exit = cli.ExitCode;
       // The count includes this supervisor. Report natural success only after
@@ -94,12 +114,13 @@ public static class DevHubJob {
 
 const bootstrap = "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\ntry {\nAdd-Type -TypeDefinition @'\n" + native + "\n'@\n";
 const launchScript = bootstrap + `
+  [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
   $line = [Console]::ReadLine()
   if (!$line) { exit 125 }
   $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
   $vars = @{}
   foreach ($entry in $request.env.PSObject.Properties) { $vars[$entry.Name] = [string]$entry.Value }
-  $result = [DevHubJob]::Run($request.jobName, $request.exe, $request.args, $request.cwd, $vars)
+  $result = [DevHubJob]::Run($request.jobName, $request.exe, $request.args, $request.cwd, $vars, [bool]$request.duplex)
   [Environment]::Exit($result)
 } catch { [Console]::Error.WriteLine('DevHub could not establish or verify its Windows process group.'); [Environment]::Exit(125) }`;
 
@@ -112,7 +133,7 @@ function quoteArgument(value) {
   return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"';
 }
 
-export function spawnCodexGroup({ executable, args, cwd, env, jobName }) {
+export function spawnCodexGroup({ executable, args, cwd, env, jobName, duplex = false }) {
   if (process.platform !== 'win32' || !validCodexJobName(jobName) || !isAbsolute(executable) || !isAbsolute(cwd)) {
     throw new Error('受管 Codex 需要可确认的 Windows 进程组和绝对路径。');
   }
@@ -122,7 +143,7 @@ export function spawnCodexGroup({ executable, args, cwd, env, jobName }) {
   child.startCodex = () => {
     if (started) return;
     started = true;
-    const payload = { jobName, exe: executable, args: args.map(quoteArgument).join(' '), cwd, env };
+    const payload = { jobName, exe: executable, args: args.map(quoteArgument).join(' '), cwd, env, duplex };
     child.stdin.write(Buffer.from(JSON.stringify(payload)).toString('base64') + '\n');
   };
   return child;

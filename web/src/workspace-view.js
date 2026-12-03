@@ -1,4 +1,5 @@
 const actionStages = {
+  owner_decision: { order: -1, label: '需要你决定', action: '查看并答复', tone: 'amber' },
   ready_for_review: { order: 0, label: '待你验收', action: '去验收', tone: 'amber' },
   scope_hold: { order: 1, label: '任务范围已变更', action: '确认新范围', tone: 'red' },
   blocked: { order: 2, label: '有问题待处理', action: '处理问题', tone: 'red' },
@@ -29,9 +30,8 @@ export function taskProgress(view, run, awaitingVerification) {
     if (awaitingVerification) return { group: 'waiting', label: '等待 QJH DevHub 核对结果', action: '查看运行', tone: 'blue' }
   }
   if (view.stage === 'waiting') {
-    if (view.latestDirection || view.handoffRead) {
-      return { group: 'waiting', label: '已收到 AI 动态', action: '查看 AI 动态', tone: 'blue' }
-    }
+    if (view.latestDirection) return { group: 'waiting', label: '已收到 AI 进展说明', action: '查看 AI 进展', tone: 'blue' }
+    if (view.handoffRead) return { group: 'waiting', label: 'AI 已读取，等待回传', action: '查看交接', tone: 'blue' }
     return { group: 'action', order: 7, label: '任务说明已准备', action: '打开任务说明', tone: 'blue' }
   }
   return { group: 'action', ...actionStages[view.stage] }
@@ -47,5 +47,6 @@ export function projectProgress(view) {
 export function sortProjectActions(entries) {
   const planRank = entry => entry.view.planningRequired === true ? 0 : entry.view.planningRequired === false ? 1 : 2
   return entries.filter(entry => entry.progress.group === 'action').sort((left, right) =>
+    Number(Boolean(right.view.ownerDecision)) - Number(Boolean(left.view.ownerDecision)) ||
     planRank(left) - planRank(right) || left.progress.order - right.progress.order)
 }

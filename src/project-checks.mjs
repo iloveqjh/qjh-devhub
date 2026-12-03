@@ -42,17 +42,25 @@ function currentManagedCheck(state, task, candidate, criterion) {
 
 export function evaluateEvidence(state, candidate, task, verifiedAttachmentIds) {
   const latest = new Map();
+  const observations = new Set();
+  const rules = new Map((task.criterionRules ?? []).map((rule) => [rule.criterion, rule]));
+  const qualifies = (entry) => {
+    const rule = rules.get(entry.criterion);
+    return !rule || (entry.environment === rule.environment && entry.source === rule.source);
+  };
   for (const entry of state.evidence) {
     if (!candidate || entry.candidateId !== candidate.id) continue;
+    // Keep the digest for existing decisions. New supplementary records cannot replace its original inputs.
+    if (entry.observationOnly && !qualifies(entry)) {
+      observations.add(entry.criterion);
+      continue;
+    }
     latest.set(JSON.stringify([entry.criterion, entry.environment, entry.source]), entry);
   }
   const effective = [...latest.values()];
-  const rules = new Map((task.criterionRules ?? []).map((rule) => [rule.criterion, rule]));
-  const eligible = effective.filter((entry) => {
-    const rule = rules.get(entry.criterion);
-    return !rule || (entry.environment === rule.environment && entry.source === rule.source);
-  });
-  const attachments = (state.attachments ?? []).filter((file) => eligible.some((entry) => entry.id === file.evidenceId));
+  const eligible = effective.filter(qualifies);
+  const eligibleIds = new Set(eligible.map((entry) => entry.id));
+  const attachments = (state.attachments ?? []).filter((file) => eligibleIds.has(file.evidenceId));
   const historicalCandidates = new Set(state.candidates.filter((entry) =>
     entry.taskId === task.id && entry.projectId === task.projectId && entry.id !== candidate?.id).map((entry) => entry.id));
   const checks = task.criteria.map((criterion) => {
@@ -73,7 +81,7 @@ export function evaluateEvidence(state, candidate, task, verifiedAttachmentIds) 
     if (pass) return { ...base, status: 'passed', reason: pass.notes };
     const files = entry ? filesFor(entry) : [];
     const historical = state.evidence.some((item) => item.criterion === criterion && historicalCandidates.has(item.candidateId));
-    const mismatched = effective.some((item) => item.criterion === criterion);
+    const mismatched = observations.has(criterion) || effective.some((item) => item.criterion === criterion);
     const invalidFile = verifiedAttachmentIds && files.some((file) => !verifiedAttachmentIds.has(file.id));
     const reason = invalidFile ? '证据附件缺失或校验失败，请重新核对并提供有效附件。' :
       entry && rule?.requiresAttachment ? '已记录观察，尚缺所需附件。' :
@@ -94,6 +102,18 @@ export function evaluateEvidence(state, candidate, task, verifiedAttachmentIds) 
       rules: task.criterionRules, ids, technical: managed.map(({ criterion, status, receiptId }) => [criterion, status, receiptId ?? null]) }) :
       digest(ids),
   };
+}
+
+export function projectWorkflowChecks(state, candidate, task, handoff) {
+  const { checks } = evaluateEvidence(state, candidate, task);
+  if (candidate || !handoff) return checks;
+  return checks.map((check) => {
+    if (check.source !== managedCheckSource || !check.receiptId) return check;
+    const run = state.codexRuns.find((item) => item.id === check.runId);
+    if (!run || run.handoffId === handoff.id) return check;
+    const { receiptId, ...historical } = check;
+    return { ...historical, handoffId: run.handoffId, status: 'stale', reason: '这条受管检查来自旧交接，当前交接尚无对应结果。' };
+  });
 }
 
 export async function verifyPrerequisiteFiles(state, references, verifyFiles) {

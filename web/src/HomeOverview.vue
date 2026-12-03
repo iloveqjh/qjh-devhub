@@ -9,9 +9,12 @@ const props = defineProps({
   taskEntries: { type: Map, required: true },
   busy: Boolean,
   hasSample: Boolean,
+  demoMode: Boolean,
+  intakeEnabled: Boolean,
   archivedCount: Number,
+  formatTime: { type: Function, required: true },
 })
-defineEmits(['create-project', 'open-example'])
+defineEmits(['create-project', 'open-example', 'capture-request'])
 
 const firstUse = computed(() => !props.projects.length)
 const projectById = computed(() => new Map(props.projects.map(project => [project.id, project])))
@@ -24,14 +27,16 @@ const actions = computed(() => {
   }
   const ranked = [...byProject.values()].map(sortProjectActions).filter(group => group.length)
     .sort((left, right) => left[0].progress.order - right[0].progress.order)
-  return [...ranked.map(group => group[0]), ...ranked.flatMap(group => group.slice(1))]
+  const queue = [...ranked.map(group => group[0]), ...ranked.flatMap(group => group.slice(1))]
+  return [...queue.filter(entry => entry.view.ownerDecision), ...queue.filter(entry => !entry.view.ownerDecision)]
 })
 const waiting = computed(() => relevantTasks.value.filter(entry => entry.progress.group === 'waiting'))
 const next = computed(() => actions.value[0])
 const projectCards = computed(() => props.projects.map(project => {
   const view = props.projectEntries.get(project.id)
   const progress = projectProgress(view)
-  return { project, progress, at: view?.recent?.[0]?.at || project.createdAt || '' }
+  const latest = view?.recent?.[0]
+  return { project, progress, latest, at: latest?.at || project.createdAt || '' }
 }).sort((left, right) => right.at.localeCompare(left.at)).slice(0, 3))
 </script>
 
@@ -43,26 +48,33 @@ const projectCards = computed(() => props.projects.map(project => {
           <h1>换个 AI 对话，<br class="desktop-break" />接着做同一项任务</h1>
           <p>把当前要求和完成标准一起交过去。拿到结果后，逐项核对。</p>
           <div class="button-row">
-            <button type="button" class="button primary" :disabled="busy" @click="$emit('open-example')">
+            <button type="button" class="button primary" :disabled="busy" @click="$emit('capture-request')">{{ intakeEnabled ? '提交交付需求' : '记下需求' }}</button>
+            <button type="button" class="button secondary" :disabled="busy" @click="$emit('open-example')">
               {{ hasSample ? '继续账单示例' : '体验账单示例' }}<Icon name="arrow" :size="17" />
             </button>
-            <button type="button" class="button secondary" :disabled="busy" @click="$emit('create-project')">创建自己的项目</button>
+            <button type="button" class="button secondary" :disabled="busy" @click="$emit('create-project')">{{ demoMode ? '创建练习项目' : '创建自己的项目' }}</button>
             <a v-if="archivedCount" class="text-button" href="#projects">查看已归档项目（{{ archivedCount }}）</a>
           </div>
         </div>
       </header>
+      <slot name="request-queue" />
     </template>
 
     <template v-else>
       <header class="page-heading home-heading">
         <h1>AI 项目工作台</h1>
-        <button type="button" class="button secondary" :disabled="busy" @click="$emit('create-project')"><Icon name="plus" :size="17" />创建项目</button>
+        <div class="button-row">
+          <button type="button" class="button primary" :disabled="busy" @click="$emit('capture-request')">{{ intakeEnabled ? '提交交付需求' : '记下需求' }}</button>
+          <button type="button" class="button secondary" :disabled="busy" @click="$emit('create-project')"><Icon name="plus" :size="17" />创建项目</button>
+        </div>
       </header>
+      <slot name="request-queue" />
       <section v-if="next" class="panel home-next" aria-labelledby="home-next-title">
         <div class="home-next-copy">
-          <div class="home-next-label"><Icon name="queue" :size="17" /><h2 id="home-next-title">下一步</h2></div>
+          <div class="home-next-label"><Icon name="queue" :size="17" /><h2 id="home-next-title">{{ next.view.ownerDecision ? '需要你决定' : '下一步' }}</h2></div>
           <p class="home-task-title">{{ next.task.title }}</p>
-          <p class="home-task-context">{{ projectById.get(next.task.projectId).name }} · {{ next.progress.label }}</p>
+          <p class="home-task-context">{{ projectById.get(next.task.projectId).name }}<template v-if="!next.view.ownerDecision"> · {{ next.progress.label }}</template></p>
+          <p v-if="next.view.ownerDecision" class="home-task-context">{{ next.view.ownerDecision.question }}</p>
         </div>
         <a class="button primary" :href="'#projects/task/' + next.task.id + (next.progress.action === '打开任务说明' ? '/handoff' : '')">{{ next.progress.action }}<Icon name="arrow" :size="17" /></a>
       </section>
@@ -81,7 +93,7 @@ const projectCards = computed(() => props.projects.map(project => {
           <ul>
             <li v-for="entry in group.entries.slice(0, 3)" :key="entry.task.id">
               <a :href="'#projects/task/' + entry.task.id">
-                <span><strong>{{ entry.task.title }}</strong><small>{{ projectById.get(entry.task.projectId).name }}</small></span>
+                <span><strong>{{ entry.task.title }}</strong><small>{{ projectById.get(entry.task.projectId).name }}</small><small v-if="entry.view.ownerDecision">{{ entry.view.ownerDecision.question }}</small></span>
                 <span class="badge" :class="'badge-' + entry.progress.tone">{{ entry.progress.label }}</span>
               </a>
             </li>
@@ -100,6 +112,7 @@ const projectCards = computed(() => props.projects.map(project => {
             <a class="panel home-project-link" :href="'#projects/project/' + card.project.id">
               <div class="home-project-name"><Icon name="project" :size="18" /><h3>{{ card.project.name }}</h3><Icon name="chevron" :size="16" class="row-arrow" /></div>
               <span class="home-project-count">{{ card.progress.total ? `${card.progress.done} / ${card.progress.total} ${card.progress.label}` : projectEntries.get(card.project.id)?.inactiveCount ? '当前没有进行中的任务' : '还没有任务' }}</span>
+              <span v-if="card.latest" class="home-project-count">{{ card.latest.label }} · {{ formatTime(card.latest.at) }}</span>
             </a>
           </li>
         </ul>

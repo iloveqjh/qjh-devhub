@@ -168,9 +168,15 @@ test('the Owner routes keep synthetic release observations, candidate decisions 
   const legacy = await request('GET', '/api/backup');
   legacy.schemaVersion = 6;
   delete legacy.state.releases[0].runningVersion;
+  const legacyClaim = { ...legacy.state.releases[0], id: 'source-less-legacy-release', outcome: 'published' };
+  legacy.state.releases.push(legacyClaim);
   legacy.sha256 = digest({ state: legacy.state, files: legacy.files });
   const restored = emptyState();
   restoreBackup(restored, legacy);
   assert.equal(restored.releases[0].candidateId, first.id);
-  assert.equal(currentReleaseObservations(restored.releases)[0].observation.outcome, 'observed');
+  const historical = currentReleaseObservations(restored.releases)[0];
+  assert.equal(historical.observation.outcome, 'observed');
+  assert.deepEqual(historical.deployment.observationIds, [legacyClaim.id]);
+  assert.equal(restored.releases[1].sourceRef, '');
+  assert.equal(restored.releases[1].runningVersion, undefined);
 });

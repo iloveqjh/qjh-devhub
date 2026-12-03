@@ -7,7 +7,9 @@ import { interruptCodexRuns, validateStoredCodexChecks } from './codex-jobs.mjs'
 import { validatePlanning } from './planning.mjs';
 import { validateProjectManagement } from './project-management.mjs';
 import { validateWorkBoundaries } from './work-boundaries.mjs';
+import { intakeCollections, validateIntakeBackup } from './intake.mjs';
 import { openLocalLease } from './local-lease.mjs';
+import { validateDiagnosisBackup } from './diagnosis.mjs';
 
 const originalCollections = [
   'ideas', 'experiments', 'opportunities', 'engagements', 'projects', 'tasks',
@@ -16,7 +18,9 @@ const originalCollections = [
 const evidenceCollections = [...originalCollections, 'memory', 'attachments'];
 const featureCollections = [...evidenceCollections, 'features', 'codeLinks'];
 const directionCollections = [...featureCollections, 'directionReports', 'corrections'];
-export const collections = [...directionCollections, 'codexRuns'];
+const baselineCollections = [...directionCollections, 'codexRuns'];
+const pilotCollections = [...baselineCollections, ...intakeCollections];
+export const collections = [...pilotCollections, 'diagnosisRounds'];
 
 export const emptyState = () => Object.fromEntries(collections.map((name) => [name, []]));
 
@@ -120,12 +124,19 @@ export async function createStore(config) {
       const [row] = await connection.rows('SELECT state FROM devhub_workspace_v1 WHERE id = 1');
       return upgradeState(row.state);
     },
+    async readIfChanged(previous = '') {
+      const [row] = await connection.rows(
+        'SELECT xmin::text AS version, CASE WHEN xmin::text <> $1 THEN state END AS state FROM devhub_workspace_v1 WHERE id = 1',
+        [previous],
+      );
+      return { version: row.version, state: row.state === null ? null : upgradeState(row.state) };
+    },
     mutate(operation) {
       return connection.transaction(async (query) => {
         const [row] = await query('SELECT state FROM devhub_workspace_v1 WHERE id = 1 FOR UPDATE');
         const state = upgradeState(row.state);
         const result = await operation(state);
-        await query('UPDATE devhub_workspace_v1 SET state = $1::text::jsonb, updated_at = now() WHERE id = 1', [JSON.stringify(state)]);
+        await query('UPDATE devhub_workspace_v1 SET state = $1::text::jsonb, updated_at = now() WHERE id = 1 AND state IS DISTINCT FROM $1::text::jsonb', [JSON.stringify(state)]);
         return { result, state };
       });
     },
@@ -138,16 +149,26 @@ export function exportBackup(state, files = []) {
   clean.runs = clean.runs.map(({ attemptToken, ...run }) => run);
   clean.codexRuns = clean.codexRuns.map(({ grantId, pid, jobName, processStartedAt, plan, ...run }) => run);
   if (files.length !== clean.attachments.length) throw new Error('无法导出不完整的附件备份。');
-  return { schemaVersion: 7, exportedAt: new Date().toISOString(), sha256: digest({ state: clean, files }), state: clean, files };
+  const hasIntake = intakeCollections.some((key) => clean[key]?.length);
+  const hasDiagnosis = clean.diagnosisRounds?.length > 0;
+  if (!hasDiagnosis) {
+    delete clean.diagnosisRounds;
+    if (!hasIntake) for (const key of intakeCollections) delete clean[key];
+  }
+  const schemaVersion = hasDiagnosis ? 9 : hasIntake ? 8 : 7;
+  return { schemaVersion, exportedAt: new Date().toISOString(), sha256: digest({ state: clean, files }), state: clean, files };
 }
 
 export function restoreBackup(state, backup) {
   if (Object.values(state).some((records) => records.length)) throw new Error('恢复目标必须为空。');
   const legacy = backup?.schemaVersion === 1;
-  const keys = { 1: originalCollections, 2: evidenceCollections, 3: featureCollections, 4: directionCollections, 5: collections, 6: collections, 7: collections }[backup?.schemaVersion];
+  const keys = { 1: originalCollections, 2: evidenceCollections, 3: featureCollections, 4: directionCollections,
+    5: baselineCollections, 6: baselineCollections, 7: baselineCollections, 8: pilotCollections, 9: collections }[backup?.schemaVersion];
   if (!backup?.state || !Number.isInteger(backup.schemaVersion) || !keys || (!legacy && !Array.isArray(backup.files)) ||
       digest(legacy ? backup.state : { state: backup.state, files: backup.files }) !== backup.sha256 ||
-      Object.keys(backup.state).length !== keys.length || !keys.every((key) => Array.isArray(backup.state[key])) || backup.state.grants.length) {
+      Object.keys(backup.state).some((key) => !keys.includes(key) && !((intakeCollections.includes(key) || key === 'diagnosisRounds') &&
+        Array.isArray(backup.state[key]) && backup.state[key].length === 0)) ||
+      !keys.every((key) => Array.isArray(backup.state[key])) || backup.state.grants.length) {
     throw new Error('备份格式、版本或摘要校验失败。');
   }
   const stored = upgradeState(backup.state);
@@ -215,11 +236,26 @@ export function restoreBackup(state, backup) {
   for (const task of stored.tasks) {
     if (task.featureId && featureIds.get(task.featureId)?.projectId !== task.projectId) throw new Error('备份任务功能关联的项目不匹配。');
   }
+  for (const idea of stored.ideas.filter(item => item.deliveryRequest && item.routedTaskId)) {
+    const task = stored.tasks.find(item => item.id === idea.routedTaskId);
+    if (task?.projectId !== idea.projectId || task?.ideaId !== idea.id) throw new Error('备份中的需求归类与关联任务不匹配。');
+  }
   const handoffById = new Map(stored.handoffs.map((item) => [item.id, item]));
   for (const report of stored.directionReports) {
     const handoff = handoffById.get(report.handoffId);
     if (handoff.taskId !== report.taskId || handoff.revision !== report.revision) throw new Error('备份方向汇报的交接信息不匹配。');
+    const validText = (value, limit) => typeof value === 'string' && Boolean(value.trim()) && value.length <= limit;
+    const decision = report.decision;
+    if (decision !== undefined && (!decision || !validText(decision.question, 500) ||
+        !Array.isArray(decision.options) || decision.options.length > 6 || decision.options.some(option => !validText(option, 160)))) {
+      throw new Error('备份中的待决定事项无效。');
+    }
+    if (report.answer !== undefined && (!decision || !validText(report.answer?.text, 1200) ||
+        typeof report.answer.at !== 'string' || !Number.isFinite(Date.parse(report.answer.at)))) {
+      throw new Error('备份中的负责人答复无效。');
+    }
   }
+  validateDiagnosisBackup(stored, backup.schemaVersion, digest);
   for (const correction of stored.corrections.filter((item) => item.previousHandoffId !== undefined)) {
     const previous = handoffById.get(correction.previousHandoffId);
     if (previous?.taskId !== correction.taskId || previous.projectId !== correction.projectId || previous.revision !== correction.fromRevision) {
@@ -229,6 +265,7 @@ export function restoreBackup(state, backup) {
   validatePlanning(stored);
   validateProjectManagement(stored, backup.schemaVersion);
   validateWorkBoundaries(stored);
+  validateIntakeBackup(stored);
   const checkIds = new Set();
   for (const run of stored.codexRuns) {
     const handoff = handoffById.get(run.handoffId);
@@ -269,6 +306,11 @@ export function restoreBackup(state, backup) {
     return evidence?.candidateId !== file.candidateId || typeof contents.get(file.id) !== 'string';
   })) throw new Error('备份的证据附件不完整或归属不匹配。');
   const original = structuredClone(stored);
+  for (const request of original.intakeRequests) {
+    request.restored = true;
+    request.state = 'paused';
+    request.reason = '从备份恢复。请在隔离工作区重新安排试验。';
+  }
   for (const run of original.runs) {
     delete run.attemptToken;
     if (['queued', 'running', 'awaiting_approval'].includes(run.status)) {

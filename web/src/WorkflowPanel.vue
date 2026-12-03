@@ -18,7 +18,8 @@ defineProps({
 })
 defineEmits(['advance', 'correct'])
 
-const sources = { agent: 'AI 回传', owner: '本人记录', devhub: 'QJH DevHub 记录', owner_observation: '人工观察', local_check: '合成内置检查', local_codex_verifier: 'QJH DevHub 受管测试' }
+const sources = { agent: 'AI 回传', owner: '本人记录', devhub: 'QJH DevHub 记录', owner_observation: '人工观察', local_check: '合成内置检查',
+  local_codex_verifier: 'QJH DevHub 受管测试', intake_independent_reviewer: '独立 Codex 复查' }
 const actionLabels = { confirm: '确认任务', handoff: '打开任务说明', delivery: '查看交付结果', evidence: '核对验收证据', review: '查看验收', managed: '查看 Codex 运行', release: '记录发布观察', dependencies: '查看前置条件' }
 function sourceLabel(source) {
   return sources[source] || '工作台记录'
@@ -63,20 +64,21 @@ function taskStageLabel(view, managedRun) {
       <component v-if="view.latestDirection || view.latestCorrection || view.observations?.length || managedRun" :is="example ? 'details' : 'div'" :class="{ 'workflow-history': example }">
       <summary v-if="example">查看示例过程</summary>
       <div class="workflow-columns" :class="{ 'workflow-single-column': example || !(view.latestDirection || view.latestCorrection) || !(view.observations?.length || managedRun) }">
-        <section v-if="!example && (view.latestDirection || view.latestCorrection)" aria-label="AI 工作说明">
-          <h3><Icon name="idea" :size="17" />AI 打算怎么做</h3>
+        <section v-if="!example && (view.latestDirection || view.latestCorrection)" :aria-label="view.latestDirection ? 'AI 工作说明' : '你的方向调整'">
+          <h3><Icon name="idea" :size="17" />{{ view.latestDirection ? 'AI 打算怎么做' : '你的方向调整' }}</h3>
           <template v-if="view.latestDirection">
             <p>{{ view.latestDirection.approach }}</p>
             <p v-if="view.latestDirection.nextAction" class="workflow-follow"><strong>{{ view.stage === 'waiting' ? 'AI 计划的下一步' : '当时计划的下一步' }}</strong> {{ view.latestDirection.nextAction }}</p>
             <time v-if="view.latestDirection.createdAt" :datetime="view.latestDirection.createdAt">{{ formatTime(view.latestDirection.createdAt) }}</time>
+            <p v-if="view.latestDirection.answer" class="workflow-follow"><strong>你已答复</strong> {{ view.latestDirection.answer.text }}</p>
             <details v-if="view.latestDirection.reason || view.latestDirection.assumptions?.length" class="workflow-details">
               <summary>查看依据与假设</summary>
               <p v-if="view.latestDirection.reason">{{ view.latestDirection.reason }}</p>
               <ul v-if="view.latestDirection.assumptions?.length"><li v-for="(assumption, index) in view.latestDirection.assumptions" :key="index">{{ assumption }}</li></ul>
             </details>
           </template>
-          <div v-if="view.latestCorrection" class="workflow-correction">
-            <strong>你的方向调整 · 修订 {{ view.latestCorrection.revision }}</strong>
+          <div v-if="view.latestCorrection" :class="{ 'workflow-correction': view.latestDirection }">
+            <small>{{ view.latestDirection ? '你的方向调整 · ' : '' }}修订 {{ view.latestCorrection.revision }}</small>
             <p>{{ view.latestCorrection.direction }}</p>
             <small v-if="view.latestCorrection.reason">{{ view.latestCorrection.reason }}</small>
           </div>
@@ -113,6 +115,8 @@ function taskStageLabel(view, managedRun) {
             <p>{{ entry.direction || entry.approach }}</p>
             <p v-if="entry.reason" class="muted">{{ entry.reason }}</p>
             <p v-if="entry.nextAction" class="muted">当时计划的下一步 · {{ entry.nextAction }}</p>
+            <p v-if="entry.decision" class="muted">AI 提问 · {{ entry.decision.question }}</p>
+            <p v-if="entry.answer" class="muted">你已答复 · {{ entry.answer.text }}</p>
             <small v-if="entry.createdAt">{{ formatTime(entry.createdAt) }}</small>
           </li>
         </ol>

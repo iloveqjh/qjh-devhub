@@ -11,13 +11,13 @@ import { isCodexGroupStopped, spawnCodexGroup, validCodexJobName } from '../src/
 const options = { skip: process.platform !== 'win32', timeout: 30000 };
 const jobName = () => 'DevHub.Codex.' + randomUUID();
 
-async function fixture(t, script, args = []) {
+async function fixture(t, script, args = [], duplex = false) {
   const cwd = await mkdtemp(join(tmpdir(), 'DevHub-进程组-'));
   const file = join(cwd, 'synthetic CLI.cjs');
   await writeFile(file, script);
   const job = jobName();
   const env = { SystemRoot: process.env.SystemRoot, DEVHUB_TEST_MARKER: '合成' };
-  const child = spawnCodexGroup({ executable: process.execPath, args: [file, ...args], cwd, env, jobName: job });
+  const child = spawnCodexGroup({ executable: process.execPath, args: [file, ...args], cwd, env, jobName: job, duplex });
   let stdout = '', stderr = '';
   child.stdout.on('data', data => { stdout += data; });
   child.stderr.on('data', data => { stderr += data; });
@@ -29,6 +29,29 @@ async function fixture(t, script, args = []) {
   });
   return { child, job, cwd, closed, output: () => ({ stdout, stderr }) };
 }
+
+test('Windows JSON line transport preserves UTF-8 and closes its descendants when the host pipe closes', options, async t => {
+  const run = await fixture(t, `
+    const { spawn } = require('node:child_process');
+    const { createInterface } = require('node:readline');
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 25000)'], { stdio:'ignore', windowsHide:true });
+    const input = createInterface({ input: process.stdin });
+    input.on('line', text => process.stdout.write(JSON.stringify({ command: JSON.parse(text), child: child.pid }) + '\\n'));
+  `, [], true);
+  const command = { id: 1, method: '测试', instruction: '只改合成目录' };
+  run.child.startCodex();
+  run.child.stdin.write(JSON.stringify(command) + '\n');
+  await until(() => run.output().stdout.includes('\n'));
+  const response = JSON.parse(run.output().stdout);
+  assert.deepEqual(response.command, command);
+  assert.match(run.output().stderr, /DEVHUB_JOB_CHILD [1-9][0-9]*/);
+  assert.ok(exists(response.child));
+  assert.equal(await isCodexGroupStopped(run.job), false);
+  run.child.stdin.end();
+  await run.closed;
+  await until(() => !exists(response.child));
+  assert.equal(await isCodexGroupStopped(run.job), true);
+});
 
 function exists(pid) {
   try { process.kill(pid, 0); return true; }
